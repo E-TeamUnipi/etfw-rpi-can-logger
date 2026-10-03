@@ -1,0 +1,54 @@
+#!/bin/sh
+# Early init. Must be fast: no fsck, no waiting for devices.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o gid=5,mode=620,ptmxmode=0666 devpts /dev/pts
+mount -t tmpfs -o mode=0755,nosuid,nodev,size=16M tmpfs /run
+mount -t tmpfs -o mode=1777,nosuid,nodev,size=16M tmpfs /tmp
+mount -t tmpfs -o mode=0755,nosuid,nodev,size=4M tmpfs /var/lib
+mkdir -p /run/lock /var/lib/misc
+ln -sf /proc/self/fd /dev/fd
+ln -sf /proc/self/fd/0 /dev/stdin
+ln -sf /proc/self/fd/1 /dev/stdout
+ln -sf /proc/self/fd/2 /dev/stderr
+
+# boot partition (config) read-only: a power cut can never damage it
+mount -t vfat -o ro,noatime,fmask=0133,dmask=0022 /dev/mmcblk0p1 /boot
+
+hostname -F /etc/hostname
+ip link set lo up
+
+# in-memory log, read with "logread" / "logread -f"
+syslogd -C256
+
+echo /sbin/mdev > /proc/sys/kernel/hotplug
+mdev -s &
+# under-voltage sensor: logs "Undervoltage detected!" to dmesg (red LED off)
+modprobe raspberrypi-hwmon 2>/dev/null
+
+. /usr/libexec/canbridge/functions
+led searching
+
+# Route the Ethernet side to the hotspot, masqueraded behind the bridge's
+# hotspot address: the logger sees an ordinary hotspot client and needs no
+# route back. Nothing on the hotspot can open connections to the cable side.
+echo 1 > /proc/sys/net/ipv4/ip_forward
+nft -f - <<EON 2>&1 | logger -t nat
+table ip canbridge {
+	chain forward {
+		type filter hook forward priority filter; policy drop;
+		ct state established,related accept
+		iifname "eth0" oifname "wlan0" accept
+	}
+	chain postrouting {
+		type nat hook postrouting priority srcnat;
+		oifname "wlan0" masquerade
+	}
+}
+EON
+
+exit 0

@@ -1,7 +1,10 @@
 #!/bin/sh
 # Build the SD card image with Buildroot, natively on the build machine.
 #
-#   scripts/build-image.sh [--docker|--native] [--clean] [-j N] rpi3|rpi4|rpi5 [make targets]
+#   scripts/build-image.sh [--docker|--native] [--clean] [-j N] rpi3|rpi4|rpi5|bridge-rpi3 [make targets]
+#
+#   bridge-rpi3 is the Wi-Fi bridge (a Pi 3 between a computer's Ethernet
+#   port and the logger's hotspot), not a logger.
 #
 #   --native  build directly (default on Linux, x86_64 or aarch64)
 #   --docker  build in a container for the host's own architecture
@@ -29,7 +32,7 @@ while [ $# -gt 0 ]; do
 	--clean) CLEAN=1 ;;
 	-j) JOBS=$2; shift ;;
 	-j*) JOBS=${1#-j} ;;
-	-h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+	-h|--help) sed -n '2,19p' "$0"; exit 0 ;;
 	-*) echo "unknown option: $1" >&2; exit 2 ;;
 	*) break ;;
 	esac
@@ -37,9 +40,12 @@ while [ $# -gt 0 ]; do
 done
 BOARD=${1:-rpi4}
 [ $# -gt 0 ] && shift
-DEFCONFIG=canlogger_${BOARD}_defconfig
+case $BOARD in
+bridge-*) DEFCONFIG=canbridge_${BOARD#bridge-}_defconfig ;;
+*) DEFCONFIG=canlogger_${BOARD}_defconfig ;;
+esac
 if [ ! -f "$HERE/buildroot/configs/$DEFCONFIG" ]; then
-	echo "unknown board '$BOARD' (rpi3, rpi4, rpi5)" >&2
+	echo "unknown board '$BOARD' (rpi3, rpi4, rpi5, bridge-rpi3)" >&2
 	exit 2
 fi
 if [ -z "$MODE" ]; then

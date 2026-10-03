@@ -30,7 +30,7 @@ can send frames.
 | `crates/canlog-analysis` | Frame timing on the wire, log import, bus load, response-time analysis, plot series |
 | `crates/canlog-wasm` | The two crates above compiled to WebAssembly for the app |
 | `webapp/` | The app: vanilla JS + the wasm engine, installable, works offline |
-| `buildroot/` | BR2_EXTERNAL tree: defconfigs for Pi 3 B, Pi 4 and Pi 5, kernel fragment, init, services |
+| `buildroot/` | BR2_EXTERNAL tree: defconfigs for Pi 3 B, Pi 4 and Pi 5, kernel fragment, init, services; and the Pi 3 Wi-Fi bridge image (`board/canbridge`) |
 
 If `canweb` or `canble` crashes, recording continues. `canlogd` is restarted by
 init if it ever exits, and a hardware watchdog reboots the Pi if it hangs.
@@ -243,6 +243,48 @@ or ACKs.
 - Frames you send are recorded like any other frame and marked `Tx` in ASC
   exports.
 
+### Staying online: the Wi-Fi bridge (Pi 3)
+
+Joining `ET-18` takes the laptop off the internet. A spare Pi 3 B / 3 B+
+can join the hotspot instead, and the laptop talks to it over Ethernet
+while its own Wi-Fi stays on the internet:
+
+```
+laptop ── Wi-Fi ──► internet (unchanged)
+  └── Ethernet ── Pi 3 bridge ── Wi-Fi ──► ET-18 ──► logger 192.168.4.1
+      10.44.0.x     10.44.0.1      NAT
+```
+
+```sh
+scripts/build-image.sh bridge-rpi3    # -> output-bridge-rpi3/images/sdcard.img
+```
+
+The hotspot name and password come from the same `local.conf` as the
+logger. Only the `wifi_*` keys are copied into `bridge.conf` on the boot
+partition, which you can also edit there.
+
+Plug the Pi into the laptop with a cable (a USB-C Ethernet adapter on a
+Mac). The bridge's DHCP gives the laptop an address with **no default
+route and no DNS**, so the internet stays on Wi-Fi. It also gives a route to
+the logger alone (DHCP option 121, `192.168.4.1/32` via `10.44.0.1`). In
+the app, connect over Wi-Fi as usual: the address is still `192.168.4.1`.
+The logger sees the bridge as an ordinary hotspot client and needs no
+changes.
+
+- The green LED blinks while the bridge looks for the hotspot, and stays on
+  once it has an address there.
+- If the route is missing on the laptop (`route -n get 192.168.4.1` on
+  macOS should show the Ethernet interface), add it by hand:
+  `sudo route -n add -host 192.168.4.1 10.44.0.1`.
+- `ssh root@10.44.0.1` reaches the bridge, and `ssh root@192.168.4.1` reaches
+  the logger through it.
+- Power: the bridge runs on one core at 600 MHz and draws about 1.5 W, so
+  a laptop USB port can power it, but only through a short, thick cable.
+  A thin or long micro-USB cable drops below 4.63 V even at idle. The red
+  LED then goes off, and `dmesg | grep -i undervoltage` on the bridge
+  reports it. Under-voltage throttles the CPU and can make Wi-Fi or Ethernet
+  drop out. The root filesystem is read-only, so pulling the cable is safe.
+
 ### Building and testing the app locally
 
 ```sh
@@ -344,6 +386,7 @@ The following has **not been run on a Pi yet**:
 - the GPIO power-fail input
 - BlueZ advertising, and the app over Bluetooth
 - hostapd/dnsmasq
+- the Wi-Fi bridge image (wpa_supplicant, NAT, the option 121 route on macOS)
 - sending on a real adapter (listen-only/one-shot switching, `MSG_DONTROUTE`
   marking of our own frames)
 - actual boot time

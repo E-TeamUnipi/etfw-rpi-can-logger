@@ -1,0 +1,8 @@
+#!/bin/sh
+# Reacts to Wi-Fi connects/disconnects (wpa-event).
+. /usr/libexec/canbridge/functions
+if ! wait_for /run/wpa_supplicant/wlan0 30; then
+	sleep 5
+	exit 1
+fi
+exec wpa_cli -i wlan0 -p /run/wpa_supplicant -a /usr/libexec/canbridge/wpa-event

@@ -1,0 +1,20 @@
+#!/bin/sh
+# udhcpc script for wlan0. Only the address: the logger's default route and
+# DNS are not used (the bridge itself never needs the internet).
+. /usr/libexec/canbridge/functions
+case $1 in
+deconfig)
+	ip -4 addr flush dev "$interface"
+	ip link set "$interface" up
+	led searching
+	;;
+bound|renew)
+	if ! ip -4 addr show dev "$interface" | grep -q "inet $ip/$mask "; then
+		ip -4 addr flush dev "$interface"
+		ip addr add "$ip/$mask" dev "$interface"
+		logger -t udhcpc "$interface: $ip/$mask"
+	fi
+	led connected
+	;;
+esac
+exit 0

@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        board: [rpi3, rpi4, rpi5]
+        board: [rpi3, rpi4, rpi5, bridge-rpi3]
     steps:
       - uses: actions/checkout@v4
       # the runner starts with ~14 GB free; a Pi build needs more

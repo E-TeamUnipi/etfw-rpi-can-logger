@@ -1,0 +1,14 @@
+#!/bin/sh
+# wpa_cli action script: wpa-event IFACE CONNECTED|DISCONNECTED
+. /usr/libexec/canbridge/functions
+case $2 in
+CONNECTED)
+	logger -t wifi "joined $(conf wifi_ssid ET-18)"
+	# the logger may have rebooted: ask for the address again right away
+	killall -USR1 udhcpc 2>/dev/null
+	;;
+DISCONNECTED)
+	logger -t wifi "lost the hotspot"
+	led searching
+	;;
+esac

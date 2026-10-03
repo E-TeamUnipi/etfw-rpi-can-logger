@@ -1,0 +1,32 @@
+#!/bin/sh
+# Ethernet side: fixed address, and DHCP for the computer on the cable.
+#
+# The computer gets an address but NO default route and NO DNS server, so it
+# keeps using its own Wi-Fi for the internet. Instead it gets a static route
+# to the logger (DHCP option 121, applied by macOS, Linux and Windows; 249 is
+# the old Windows variant). A /32 route also wins over a home or campus
+# network that happens to use the same subnet as the hotspot.
+. /usr/libexec/canbridge/functions
+IP=$(conf eth_ip 10.44.0.1)
+NET=${IP%.*}
+LOGGER=$(conf logger_ip 192.168.4.1)
+
+if ! wait_for /sys/class/net/eth0 30; then
+	logger -t dnsmasq "no eth0"
+	sleep 10
+	exit 1
+fi
+ip addr flush dev eth0
+ip addr add "$IP/24" dev eth0
+ip link set eth0 up
+
+exec dnsmasq -k --conf-file=/dev/null --port=0 \
+	--interface=eth0 --bind-dynamic --except-interface=lo \
+	--dhcp-authoritative --dhcp-rapid-commit \
+	--dhcp-range="$NET.2,$NET.20,255.255.255.0,12h" \
+	--dhcp-option=3 \
+	--dhcp-option=6 \
+	--dhcp-option=option:classless-static-route,"$LOGGER/32,$IP" \
+	--dhcp-option=249,"$LOGGER/32,$IP" \
+	--dhcp-leasefile=/run/dnsmasq.leases \
+	--log-facility=- 2>&1 | logger -t dnsmasq

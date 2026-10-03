@@ -1,5 +1,5 @@
 # Helpers for local.conf (sourced by post-build.sh and post-image.sh).
-LOCAL_CONF="$(dirname "$0")/local.conf"
+LOCAL_CONF="${LOCAL_CONF:-$(dirname "$0")/local.conf}"
 
 # local_conf KEY -> value from local.conf, empty if unset
 local_conf() {

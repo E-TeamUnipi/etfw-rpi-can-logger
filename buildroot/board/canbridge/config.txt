@@ -1,0 +1,33 @@
+# Raspberry Pi firmware settings for the CAN logger Wi-Fi bridge (Pi 3).
+# This file is on the FAT boot partition: you can edit it from any computer.
+
+kernel=Image
+arm_64bit=1
+
+# --- boot fast, headless -----------------------------------------------------
+disable_splash=1
+boot_delay=0
+avoid_warnings=1
+camera_auto_detect=0
+display_auto_detect=0
+disable_fw_kms_setup=1
+dtparam=audio=off
+dtoverlay=disable-bt
+
+# cut-down GPU firmware: faster start, more RAM for Linux
+start_file=start_cd.elf
+fixup_file=fixup_cd.dat
+gpu_mem=16
+
+# --- low power: a laptop USB port is enough ----------------------------------
+# Routing needs little CPU. Capping the clock (and no boot turbo) keeps the
+# current peaks low, so a laptop port and cable don't drop below 4.63 V
+# (red LED off = under-voltage; "dmesg | grep -i undervoltage" on the bridge).
+# cmdline.txt also runs Linux on one core (maxcpus=1).
+arm_freq=600
+
+# --- debugging ---------------------------------------------------------------
+# Serial console is off. To get a login on the GPIO UART (pins 8/10):
+#   1. set enable_uart=1 below
+#   2. add  console=serial0,115200  at the start of cmdline.txt
+enable_uart=0

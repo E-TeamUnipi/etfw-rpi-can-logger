@@ -1,0 +1,35 @@
+# shell helpers for the bridge scripts
+CONF=/boot/bridge.conf
+
+# conf KEY [DEFAULT]  -> value from bridge.conf (last one wins)
+conf() {
+	v=$(sed -n "s/^[[:space:]]*$1[[:space:]]*=\(.*\)$/\1/p" "$CONF" 2>/dev/null | tail -n 1 |
+		sed 's/\r$//; s/[[:space:]]*#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/')
+	[ -n "$v" ] && echo "$v" || echo "$2"
+}
+
+# wait_for PATH SECONDS
+wait_for() {
+	i=0
+	while [ ! -e "$1" ] && [ $i -lt $(( $2 * 10 )) ]; do
+		sleep 0.1
+		i=$((i + 1))
+	done
+	[ -e "$1" ]
+}
+
+idle_forever() {
+	exec sleep 2147483647
+}
+
+# led searching|connected  -> green ACT LED blinks / stays on
+led() {
+	for l in /sys/class/leds/ACT /sys/class/leds/led0; do
+		[ -d "$l" ] || continue
+		case $1 in
+		connected) echo default-on > "$l/trigger" ;;
+		*) echo timer > "$l/trigger" ;;
+		esac
+		return
+	done
+}

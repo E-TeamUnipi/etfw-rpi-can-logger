@@ -1,0 +1,18 @@
+# CAN logger Wi-Fi bridge init (BusyBox). sysinit mounts things and sets up
+# forwarding/NAT; then every service below starts at once.
+# "respawn" = restarted by init if it exits or crashes.
+
+::sysinit:/etc/init/rc.sysinit
+
+::respawn:/usr/libexec/canbridge/run-wpa
+::respawn:/usr/libexec/canbridge/run-wpa-events
+::respawn:/usr/libexec/canbridge/run-udhcpc
+::respawn:/usr/libexec/canbridge/run-dnsmasq
+::respawn:/usr/libexec/canbridge/run-dropbear
+
+# login on the console, if one is enabled in cmdline.txt (see config.txt)
+console::respawn:/sbin/getty -L console 0 vt100
+
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/sync
+::shutdown:/bin/umount -a -r

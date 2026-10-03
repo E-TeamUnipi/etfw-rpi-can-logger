@@ -1,0 +1,12 @@
+#!/bin/sh
+# Hotspot address from the logger's DHCP server. Starts once Wi-Fi has
+# associated (no point asking before), then retries every 2 s while the
+# logger is away; wpa-event makes it ask again on every reconnect.
+. /usr/libexec/canbridge/functions
+wait_for /sys/class/net/wlan0 30 || { sleep 5; exit 1; }
+until wpa_cli -p /run/wpa_supplicant -i wlan0 status 2>/dev/null | grep -q '^wpa_state=COMPLETED'; do
+	sleep 1
+done
+exec /usr/libexec/canbridge/run udhcpc \
+	udhcpc -f -i wlan0 -t 3 -T 1 -A 2 -x hostname:"$(hostname)" \
+	-s /usr/libexec/canbridge/udhcpc-event

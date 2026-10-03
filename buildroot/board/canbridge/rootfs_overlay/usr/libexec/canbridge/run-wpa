@@ -1,0 +1,38 @@
+#!/bin/sh
+# Wi-Fi client: joins the logger's hotspot and stays on it (wpa_supplicant
+# rescans and reconnects by itself when the logger reboots).
+. /usr/libexec/canbridge/functions
+
+modprobe brcmfmac 2>/dev/null
+if ! wait_for /sys/class/net/wlan0 10; then
+	logger -t wpa_supplicant "no wlan0"
+	sleep 10
+	exit 1
+fi
+
+SSID=$(conf wifi_ssid ET-18)
+# wifi_psk (the 64-hex-digit key) takes precedence over the plain password
+PSK=$(conf wifi_psk)
+if [ -n "$PSK" ] && echo "$PSK" | grep -qE '^[0-9a-fA-F]{64}$'; then
+	KEYLINE="psk=$PSK"
+else
+	[ -n "$PSK" ] && logger -t wpa_supplicant "wifi_psk must be 64 hex digits, ignoring it"
+	KEYLINE="psk=\"$(conf wifi_password canlogger)\""
+fi
+
+umask 077
+cat > /run/wpa_supplicant.conf <<EOC
+ctrl_interface=/run/wpa_supplicant
+country=$(conf wifi_country IT)
+network={
+	ssid="$SSID"
+	key_mgmt=WPA-PSK
+	$KEYLINE
+}
+EOC
+
+ip link set wlan0 up
+# power saving delays frames by up to ~100 ms: bad for the live stream
+iw dev wlan0 set power_save off 2>/dev/null
+exec /usr/libexec/canbridge/run wpa_supplicant \
+	wpa_supplicant -i wlan0 -D nl80211 -c /run/wpa_supplicant.conf
