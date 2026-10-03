@@ -218,6 +218,35 @@ mod tests {
     }
 
     #[test]
+    fn long_symbols() {
+        let d = parse(concat!(
+            "BO_ 34 BMS_MASTER_BMS_Master_Pack__0000: 8 X\n",
+            " SG_ PackCurrentInstantaneous_0000 M : 0|4@1+ (1,0) [0|15] \"\" X\n",
+            " SG_ Deep m1 : 8|8@1+ (1,0) [0|255] \"\" X\n",
+            "BO_ 66 BMS_MASTER_BMS_Master_Pack__0001: 8 X\n",
+            " SG_ A : 0|8@1+ (1,0) [0|255] \"\" X\n",
+            "CM_ SG_ 34 PackCurrentInstantaneous_0000 \"selector\";\n",
+            "BA_DEF_ BO_ \"SystemMessageLongSymbol\" STRING ;\n",
+            "BA_DEF_ SG_ \"SystemSignalLongSymbol\" STRING ;\n",
+            "BA_ \"SystemMessageLongSymbol\" BO_ 34 \"BMS_MASTER_BMS_Master_Pack_Info_1\";\n",
+            "BA_ \"SystemMessageLongSymbol\" BO_ 66 \"BMS_MASTER_BMS_Master_Pack_Info_2\";\n",
+            "BA_ \"SystemSignalLongSymbol\" SG_ 34 PackCurrentInstantaneous_0000 \"PackCurrentInstantaneousSelector\";\n",
+            "VAL_ 34 PackCurrentInstantaneous_0000 1 \"one\" ;\n",
+            "SG_MUL_VAL_ 34 Deep PackCurrentInstantaneous_0000 1-1;\n",
+        ));
+        assert!(d.warnings.is_empty(), "{:?}", d.warnings);
+        assert_eq!(d.message_by_name("BMS_MASTER_BMS_Master_Pack_Info_1").unwrap().id, 34);
+        assert_eq!(d.message_by_name("BMS_MASTER_BMS_Master_Pack_Info_2").unwrap().id, 66);
+        let m = d.message(34, false).unwrap();
+        let sel = m.signal("PackCurrentInstantaneousSelector").unwrap();
+        assert_eq!(sel.comment, "selector");
+        assert_eq!(sel.choice(1), Some("one"));
+        assert_eq!(m.signal("Deep").unwrap().mux_ext[0].switch, "PackCurrentInstantaneousSelector");
+        let names: Vec<_> = decode_message(m, &[1, 7, 0, 0, 0, 0, 0, 0]).into_iter().map(|s| s.name).collect();
+        assert_eq!(names, ["PackCurrentInstantaneousSelector", "Deep"]);
+    }
+
+    #[test]
     fn tolerant() {
         let d = parse("BO_ 1 A: 8 X\n SG_ bad : x|8@1+ (1,0) [0|0] \"\" X\n SG_ ok : 0|8@1+ (1,0) [0|0] \"\" X\nWHATEVER foo bar;\nBO_ 2 B: 8 X\n");
         assert_eq!(d.messages.len(), 2);

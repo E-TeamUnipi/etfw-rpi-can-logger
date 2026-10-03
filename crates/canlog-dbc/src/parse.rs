@@ -531,6 +531,36 @@ pub fn parse(src: &str) -> Dbc {
             }
         }
     }
+    // Vector limits symbols to 32 characters and keeps the full name in
+    // System*LongSymbol. Renamed last: everything above refers to the symbol.
+    for (raw, &m) in &by_raw {
+        let msg = &mut dbc.messages[m];
+        if let Some(AttrVal::Str(long)) = attrs.msg.get(raw).and_then(|a| a.get("SystemMessageLongSymbol")) {
+            if !long.is_empty() {
+                msg.name = long.clone();
+            }
+        }
+        let renames: Vec<(String, String)> = msg
+            .signals
+            .iter()
+            .filter_map(|s| match attrs.sig.get(&(*raw, s.name.clone()))?.get("SystemSignalLongSymbol")? {
+                AttrVal::Str(long) if !long.is_empty() => Some((s.name.clone(), long.clone())),
+                _ => None,
+            })
+            .collect();
+        for (short, long) in renames {
+            for s in &mut msg.signals {
+                if s.name == short {
+                    s.name = long.clone();
+                }
+                for r in &mut s.mux_ext {
+                    if r.switch == short {
+                        r.switch = long.clone();
+                    }
+                }
+            }
+        }
+    }
     let net_num = |names: &[&str]| -> Option<u32> {
         for (k, v) in &attrs.network {
             if names.iter().any(|n| n.eq_ignore_ascii_case(k)) {
