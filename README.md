@@ -284,6 +284,9 @@ Put the hold-up on the **12 V side**, before the 5 V converter:
   `buildroot/board/canlogger/rootfs_overlay` afterwards, or the next flash
   undoes it.
 - **Logs:** run `logread -f`. All services log to an in-RAM syslog.
+- **Power supply:** `dmesg | grep -i undervoltage` shows whether the Pi
+  saw its 5 V drop below 4.63 V (the red LED also goes off). Under-voltage
+  throttles the CPU and can reset USB devices, CAN adapters included.
 - **Serial console:** see the comments at the top of `config.txt`.
 - **Proper changes:** edit this repo and rebuild the image.
 
