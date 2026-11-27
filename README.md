@@ -30,6 +30,7 @@ can send frames.
 | `crates/canlog-analysis` | Frame timing on the wire, log import, bus load, response-time analysis, plot series |
 | `crates/canlog-wasm` | The two crates above compiled to WebAssembly for the app |
 | `webapp/` | The app: vanilla JS + the wasm engine, installable, works offline |
+| `ios/` | The same app in a native iPhone shell: Bluetooth and Wi-Fi to the logger work there |
 | `buildroot/` | BR2_EXTERNAL tree: defconfigs for Pi 3 B, Pi 4 and Pi 5, kernel fragment, init, services; and the Pi 3 Wi-Fi bridge image (`board/canbridge`) |
 
 If `canweb` or `canble` crashes, recording continues. `canlogd` is restarted by
@@ -226,6 +227,7 @@ It then works offline.
 | Chrome / Edge (Android, desktop) | yes | yes | yes |
 | Safari (Mac), iPhone | yes (install to Home Screen) | no | no: use http://192.168.4.1, download, then open the file |
 | Bluefy (iPhone) | yes | yes | no |
+| iOS app (`ios/`, TestFlight) | yes | yes | yes |
 
 ### Sending frames
 
