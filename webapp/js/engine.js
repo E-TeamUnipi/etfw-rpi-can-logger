@@ -16,6 +16,17 @@ worker.onmessage = ({ data }) => {
 };
 worker.onerror = e => console.error('engine worker', e);
 
+/** Whether a ReadableStream can be transferred to the worker (not in WebKit). */
+export const streamsTransferable = (() => {
+  try {
+    const s = new ReadableStream();
+    structuredClone(s, { transfer: [s] });
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
 const transferables = args => args.filter(a => a instanceof ArrayBuffer || a instanceof ReadableStream);
 
 export async function call(fn, ...args) {

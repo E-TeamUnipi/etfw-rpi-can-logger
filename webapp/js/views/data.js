@@ -39,13 +39,21 @@ export function hide() {
   clearInterval(timer);
 }
 
+let shownBuses = null;
+
 function render() {
   renderSource();
-  renderMap();
   const buses = dataset.summary?.buses ?? [];
-  const cur = busSel.value;
-  fill(busSel, buses.map(b => h('option', { value: b, selected: b === cur }, b)));
-  msgSec.hidden = !buses.length;
+  // live data changes every second: rebuild the selects only when the buses
+  // change, or an open <select> would close under the user's finger
+  const key = buses.join('\n');
+  if (key !== shownBuses) {
+    shownBuses = key;
+    renderMap();
+    const cur = busSel.value;
+    fill(busSel, buses.map(b => h('option', { value: b, selected: b === cur }, b)));
+    msgSec.hidden = !buses.length;
+  }
   renderMessages();
 }
 

@@ -20,7 +20,13 @@ export function init(el) {
   bar = h('section');
   panelsEl = h('div', { style: 'display:grid;gap:12px' });
   root.append(bar, panelsEl);
-  dataset.addEventListener('change', () => { if (dataset.kind !== 'live') { range = null; } if (visible) { renderBar(); redraw(); } });
+  dataset.addEventListener('change', () => {
+    if (dataset.kind !== 'live') range = null;
+    if (!visible) return;
+    // live data changes every second: rebuilding the bar then would close an open <select>
+    if (barKey() !== shownBar) renderBar();
+    redraw();
+  });
   profiles.changed.addEventListener('change', () => visible && redraw());
   load();
 }
@@ -51,7 +57,12 @@ function render() {
   renderPanels();
 }
 
+/** What the bar shows from the dataset (renderBar records the key it drew). */
+const barKey = () => `${dataset.kind}|${!!dataset.summary?.frames}|${!!range}`;
+let shownBar = null;
+
 function renderBar() {
+  shownBar = barKey();
   const sel = h('select', { onchange: () => { wb = books.find(b => b.id === sel.value); store.setSetting('workbook', wb?.id); range = null; render(); } },
     books.map(b => h('option', { value: b.id, selected: b.id === wb?.id }, b.name)));
   const newBook = async () => {

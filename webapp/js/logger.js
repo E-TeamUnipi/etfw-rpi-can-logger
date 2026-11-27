@@ -215,7 +215,10 @@ export async function importSession(s, progress) {
   const r = await fetch(downloadUrl(s.id, { fmt: 'asc', gz: 1 }), lna());
   if (!r.ok) throw new Error(`download failed: HTTP ${r.status}`);
   stopStream();
-  return engine.callProgress('importStream', progress, r.body, s.file_asc + '.gz');
+  const name = s.file_asc + '.gz';
+  if (engine.streamsTransferable) return engine.callProgress('importStream', progress, r.body, name);
+  // Safari/WebKit cannot hand a stream to the worker: pass the whole download as a file
+  return engine.callProgress('importFile', progress, new File([await r.blob()], name));
 }
 
 // ------------------------------------------------------------------ Bluetooth
