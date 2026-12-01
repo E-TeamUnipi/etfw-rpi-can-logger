@@ -3,7 +3,7 @@
 use crate::format::*;
 use crate::ring::{BlockStore, Ring, SessionInfo};
 use crate::timefmt;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Write};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,6 +12,9 @@ pub enum Format {
     Candump,
     /// Vector ASCII log, readable by CANalyzer/CANoe, python-can, asammdf, ...
     Asc,
+    /// The ring's own records with identity (stream.rs messages): every
+    /// record, clock sync and mark, for ett.
+    Raw,
 }
 
 impl Format {
@@ -19,6 +22,7 @@ impl Format {
         match s {
             "candump" | "log" => Some(Format::Candump),
             "asc" => Some(Format::Asc),
+            "raw" | "clr" => Some(Format::Raw),
             _ => None,
         }
     }
@@ -26,6 +30,7 @@ impl Format {
         match self {
             Format::Candump => "log",
             Format::Asc => "asc",
+            Format::Raw => "clr",
         }
     }
 }
@@ -79,27 +84,92 @@ impl Ctx {
     }
 }
 
-/// Collect interface names from the beginning of the session. If the start
-/// of the session was overwritten, the logger's periodic checkpoints (every
-/// 30 s) still carry them, so we scan forward until the first checkpoint.
-fn collect_ifaces<S: BlockStore>(ring: &mut Ring<S>, s: &SessionInfo) -> io::Result<HashMap<u8, String>> {
+/// Interface names and logger identity (META records: serial, car, device)
+/// from the beginning of the session. If the start of the session was
+/// overwritten, the logger's periodic checkpoints (every 30 s) still carry
+/// them, so we scan forward until the first checkpoint.
+pub fn session_meta<S: BlockStore>(ring: &mut Ring<S>, s: &SessionInfo) -> io::Result<(HashMap<u8, String>, BTreeMap<String, String>)> {
     let mut names = HashMap::new();
-    let last = s.last_seq;
-    ring.for_each_block(s.first_seq, last, |h, blk| {
+    let mut meta = BTreeMap::new();
+    ring.for_each_block(s.first_seq, s.last_seq, |h, blk| {
         for (_, r) in RecordIter::new(blk, h) {
-            if let Record::Iface { iface, info } = r {
-                names.entry(iface).or_insert(info.name);
+            match r {
+                Record::Iface { iface, info } => {
+                    names.entry(iface).or_insert(info.name);
+                }
+                Record::Meta(kv) => {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        meta.entry(k.to_string()).or_insert_with(|| v.to_string());
+                    }
+                }
+                _ => {}
             }
         }
         Ok(h.flags & F_CHECKPOINT == 0)
     })?;
-    Ok(names)
+    Ok((names, meta))
+}
+
+/// Identity of a session for headers and file comments: serial, car,
+/// device, ring_id, session.
+pub fn identity<S: BlockStore>(ring: &mut Ring<S>, s: &SessionInfo) -> io::Result<BTreeMap<String, String>> {
+    let (_, mut meta) = session_meta(ring, s)?;
+    meta.insert("ring_id".into(), format!("{:08x}", ring.store.ring_id()));
+    meta.insert("session".into(), s.id.to_string());
+    Ok(meta)
+}
+
+/// The session as a raw file: 'H' (identity and time, plus `extra`), each
+/// block as one 'C' chunk, then `annotations` as 'A'. The same messages as
+/// the live stream (see stream.rs), without watermarks.
+pub fn export_raw<S: BlockStore, W: Write>(ring: &mut Ring<S>, s: &SessionInfo, extra: &serde_json::Value, annotations: &[serde_json::Value], out: &mut W) -> io::Result<u64> {
+    use crate::stream;
+    let id = identity(ring, s)?;
+    let mut hello = serde_json::json!({
+        "v": stream::VERSION,
+        "kind": "raw",
+        "serial": id.get("serial"),
+        "car": id.get("car"),
+        "device": id.get("device"),
+        "ring_id": id["ring_id"],
+        "session": s.id,
+        "complete": s.complete,
+        "first_seq": s.first_seq,
+        "last_seq": s.last_seq,
+        "time_valid": s.time_valid,
+        "utc_offset_ns": s.time_valid.then_some(s.utc_offset_ns),
+        "start_utc_ms": s.start_utc_ms,
+    });
+    if let (Some(h), Some(e)) = (hello.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            h.insert(k.clone(), v.clone());
+        }
+    }
+    out.write_all(&stream::json_msg(stream::HELLO, &hello))?;
+    let mut blocks = 0u64;
+    ring.for_each_block(s.first_seq, s.last_seq, |h, blk| {
+        let mut head = stream::ChunkHead::of_block(h);
+        head.seq = h.seq;
+        out.write_all(&stream::chunk(&head, stream::block_records(blk, h), 0))?;
+        blocks += 1;
+        Ok(true)
+    })?;
+    for a in annotations {
+        out.write_all(&stream::json_msg(stream::ANNOTATION, a))?;
+    }
+    out.flush()?;
+    Ok(blocks)
 }
 
 /// Write the session to `out`. Returns the number of frames written.
 pub fn export<S: BlockStore, W: Write>(ring: &mut Ring<S>, s: &SessionInfo, fmt: Format, opt: &Options, out: &mut W) -> io::Result<u64> {
+    if fmt == Format::Raw {
+        // always the whole session: a raw file is the recording itself
+        return export_raw(ring, s, &serde_json::json!({}), &[], out);
+    }
+    let (names, meta) = session_meta(ring, s)?;
     let ctx = Ctx {
-        names: collect_ifaces(ring, s)?,
+        names,
         offset_ns: s.time_valid.then_some(s.utc_offset_ns),
         start_ts: s.start_ts_ns,
     };
@@ -120,6 +190,12 @@ pub fn export<S: BlockStore, W: Write>(ring: &mut Ring<S>, s: &SessionInfo, fmt:
         if !s.name.is_empty() {
             writeln!(buf, "// session: {}", s.name)?;
         }
+        // identity, so a tool can tell which logger, card and session this was
+        let mut ident = format!("// logger: ring_id={:08x} session={}", ring.store.ring_id(), s.id);
+        for (k, v) in &meta {
+            ident.push_str(&format!(" {k}={v}"));
+        }
+        writeln!(buf, "{ident}")?;
         let mut chans: Vec<_> = ctx.names.iter().collect();
         chans.sort();
         for (idx, name) in chans {
@@ -249,7 +325,7 @@ pub fn export<S: BlockStore, W: Write>(ring: &mut Ring<S>, s: &SessionInfo, fmt:
     if !complete {
         let note = match fmt {
             Format::Asc => "// export truncated: data was overwritten while reading\n",
-            Format::Candump => "",
+            Format::Candump | Format::Raw => "",
         };
         buf.extend_from_slice(note.as_bytes());
     }

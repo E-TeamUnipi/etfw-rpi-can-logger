@@ -1,13 +1,20 @@
 //! canble: Bluetooth LE GATT service for the CAN logger.
 //!
 //! Meant for quick checks from a phone (Web Bluetooth page, see webapp/):
-//! status and live data at ~1 Hz, time sync, naming, markers, Wi-Fi on/off.
-//! Bulk downloads go over Wi-Fi.
+//! status and live data at ~1 Hz, time sync, naming, marks, Wi-Fi on/off.
+//! Bulk downloads and sending frames go over Wi-Fi.
+//!
+//! Open to anyone in range, no pairing (iOS and BlueZ pairing is fragile and
+//! bonds would not survive a reboot): that is why sending is refused here.
+//! Several phones can be connected at once; per-phone state is keyed by
+//! device address.
 //!
 //! Service 6e7c0001-4f3a-4b8e-9a6d-2c1b0e5f7a10
 //!   6e7c0002  status   read    compact JSON
 //!   6e7c0003  live     read    compact JSON, most recent frames per id
 //!   6e7c0004  command  write   JSON line(s) terminated by '\n'
+//!   6e7c0005  marks    read    compact JSON: today's marks, current values, presets
+//!                              (re-read when the status's "mk" changes)
 //!
 //! Values can be longer than the MTU; clients use long reads (Web Bluetooth
 //! does this automatically). A read at offset 0 takes a fresh snapshot, reads
@@ -31,6 +38,7 @@ const SERVICE: Uuid = Uuid::from_u128(0x6e7c0001_4f3a_4b8e_9a6d_2c1b0e5f7a10);
 const CH_STATUS: Uuid = Uuid::from_u128(0x6e7c0002_4f3a_4b8e_9a6d_2c1b0e5f7a10);
 const CH_LIVE: Uuid = Uuid::from_u128(0x6e7c0003_4f3a_4b8e_9a6d_2c1b0e5f7a10);
 const CH_CMD: Uuid = Uuid::from_u128(0x6e7c0004_4f3a_4b8e_9a6d_2c1b0e5f7a10);
+const CH_MARKS: Uuid = Uuid::from_u128(0x6e7c0005_4f3a_4b8e_9a6d_2c1b0e5f7a10);
 
 const WIFI_OFF_FLAG: &str = "/run/wifi.disabled";
 
@@ -64,14 +72,14 @@ impl Pager {
 
 struct Ctx {
     ctl: PathBuf,
-    pin: Option<String>,
     ssid: String,
     ap_ip: String,
     /// paged snapshot per (device, characteristic)
     snapshots: Mutex<HashMap<(Address, u8), Pager>>,
     /// partial command lines per device
     pending: Mutex<HashMap<Address, Vec<u8>>>,
-    last_result: Mutex<String>,
+    /// result of each phone's last command, shown in its status reads
+    last_result: Mutex<HashMap<Address, String>>,
 }
 
 async fn ctl(path: &Path, cmd: &Value) -> Result<Value, String> {
@@ -108,7 +116,7 @@ fn set_wifi(on: bool) {
 }
 
 /// Compact status for BLE (full status is ~1-2 KB, this is ~300-900 bytes).
-async fn status_bytes(ctx: &Ctx) -> Vec<u8> {
+async fn status_bytes(ctx: &Ctx, dev: Address) -> Vec<u8> {
     let s = match ctl(&ctx.ctl, &json!({"cmd": "status"})).await {
         Ok(v) => v,
         Err(e) => return json!({"st": "offline", "err": e}).to_string().into_bytes(),
@@ -131,11 +139,15 @@ async fn status_bytes(ctx: &Ctx) -> Vec<u8> {
         "fps": s["rec"]["fps"], "fr": s["rec"]["frames"], "drop": s["rec"]["dropped_frames"],
         "werr": s["rec"]["write_errors"], "lost": s["rec"]["lost_blocks"],
         "t": s["time"]["utc_ms"], "tsrc": s["time"]["source"],
+        // last clock sync written [utc_ms, source, by, age_s], for "synced by ..." notifications
+        "ls": s["time"]["last_sync"].as_object().map(|l| json!([l["utc_ms"], l["source"], l["by"], l["age_s"]])),
+        "car": s["logger"]["car"], "sn": s["logger"]["serial"],
         "pf": s["power"]["fail"], "pfn": s["power"]["events"],
         "ring": s["ring"]["used_pct"], "wrap": s["ring"]["wrapped"], "hrs": s["ring"]["hours_at_current_rate"],
         "up": s["uptime_s"],
+        "mk": s["marks_seq"],
         "wifi": {"on": wifi_enabled(), "up": wifi_up(), "ssid": current_ssid(ctx), "ip": ctx.ap_ip},
-        "res": *ctx.last_result.lock().unwrap(),
+        "res": ctx.last_result.lock().unwrap().get(&dev).cloned().unwrap_or_default(),
         "if": ifs,
     })
     .to_string()
@@ -162,18 +174,49 @@ async fn live_bytes(ctx: &Ctx) -> Vec<u8> {
     Value::Array(out).to_string().into_bytes()
 }
 
+/// Today's marks for BLE: presets, current values on the session and the day,
+/// events, and the latest records (newest first) as
+/// [created, author, op, on, text].
+async fn marks_bytes(ctx: &Ctx) -> Vec<u8> {
+    let v = match ctl(&ctx.ctl, &json!({"cmd": "annotations"})).await {
+        Ok(v) => v,
+        Err(e) => return json!({"ok": false, "err": e}).to_string().into_bytes(),
+    };
+    let recs: Vec<&Value> = v["records"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+    let text = |r: &Value| -> String {
+        match r["op"].as_str().unwrap_or("") {
+            "set" => r["attrs"].as_object().map(|a| a.iter().map(|(k, v)| format!("{k}={}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
+            "unset" => r["keys"].as_array().map(|k| k.iter().filter_map(|k| k.as_str()).collect::<Vec<_>>().join(" ")).unwrap_or_default(),
+            "add" => format!("{}:{}", r["kind"].as_str().unwrap_or(""), r["name"].as_str().unwrap_or("")),
+            _ => r["target"].as_str().unwrap_or("").to_string(),
+        }
+    };
+    let on = |r: &Value| match r["on_kind"].as_str().unwrap_or("") {
+        "recording" => "session",
+        "" => "",
+        k => k,
+    }
+    .to_string();
+    let latest: Vec<Value> = recs.iter().rev().take(12).map(|r| json!([r["created"], r["author"], r["op"], on(r), text(r)])).collect();
+    let events: Vec<Value> = v["events"]
+        .as_array()
+        .map(|a| a.iter().map(|e| json!([e["id"], e["kind"], e["name"], e["t0"], e["t1"], e["author"]])).collect())
+        .unwrap_or_default();
+    json!({
+        "ok": v["available"], "err": v["error"], "clk": v["clock_set"], "day": v["day"], "pre": v["presets"],
+        "ses": v["session"], "dat": v["day_attrs"], "ev": events, "rec": latest,
+    })
+    .to_string()
+    .into_bytes()
+}
+
 async fn handle_line(ctx: &Ctx, line: &str) -> String {
     let mut v: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => return format!("bad json: {e}"),
     };
-    if let Some(pin) = &ctx.pin {
-        if v.get("pin").and_then(|p| p.as_str()) != Some(pin.as_str()) {
-            return "wrong pin".into();
-        }
-    }
     if let Some(o) = v.as_object_mut() {
-        o.remove("pin");
+        o.remove("pin"); // sent by older apps
     }
     let cmd = v["cmd"].as_str().unwrap_or("").to_string();
     match cmd.as_str() {
@@ -182,14 +225,16 @@ async fn handle_line(ctx: &Ctx, line: &str) -> String {
             set_wifi(on);
             format!("wifi {}", if on { "on" } else { "off" })
         }
-        "send" | "tx_mode" if ctx.pin.is_none() => format!("{cmd} refused: set control_pin in logger.conf to allow sending"),
-        "timesync" | "name" | "mark" | "new_session" | "send" | "tx_mode" => {
+        "send" => "send refused: sending frames needs Wi-Fi".into(),
+        // switching back to listen-only is always safe
+        "tx_mode" if v["on"].as_bool() != Some(false) => "tx_mode refused: sending frames needs Wi-Fi".into(),
+        "timesync" | "name" | "mark" | "new_session" | "tx_mode" | "annotate" => {
             if cmd == "timesync" {
                 v["source"] = json!("ble");
             }
             match ctl(&ctx.ctl, &v).await {
                 Ok(r) if r["ok"].as_bool() == Some(true) => format!("{cmd} ok"),
-                Ok(r) => format!("{cmd} failed: {}", r["error"]),
+                Ok(r) => format!("{cmd} failed: {}", r["error"].as_str().unwrap_or("?")),
                 Err(e) => format!("{cmd} failed: {e}"),
             }
         }
@@ -209,7 +254,15 @@ fn read_char(uuid: Uuid, which: u8, ctx: Arc<Ctx>) -> Characteristic {
                     let off = req.offset as usize;
                     let val = if off == 0 {
                         let need = ctx.snapshots.lock().unwrap().get(&key).is_none_or(|p| p.next >= p.pages.len());
-                        let fresh = if !need { Vec::new() } else if which == 0 { status_bytes(&ctx).await } else { live_bytes(&ctx).await };
+                        let fresh = if !need {
+                            Vec::new()
+                        } else {
+                            match which {
+                                0 => status_bytes(&ctx, req.device_address).await,
+                                1 => live_bytes(&ctx).await,
+                                _ => marks_bytes(&ctx).await,
+                            }
+                        };
                         ctx.snapshots.lock().unwrap().entry(key).or_default().read(|| fresh)
                     } else {
                         ctx.snapshots.lock().unwrap().get(&key).map(|p| p.cur.clone()).unwrap_or_default()
@@ -256,7 +309,7 @@ fn cmd_char(ctx: Arc<Ctx>) -> Characteristic {
                     for l in lines.into_iter().filter(|l| !l.is_empty()) {
                         let r = handle_line(&ctx, &l).await;
                         eprintln!("canble: {} -> {r}", req.device_address);
-                        *ctx.last_result.lock().unwrap() = r;
+                        ctx.last_result.lock().unwrap().insert(req.device_address, r);
                     }
                     Ok(())
                 })
@@ -276,34 +329,79 @@ async fn serve(ctx: Arc<Ctx>, name: &str) -> bluer::Result<()> {
     adapter.set_alias(name.clone()).await?;
     eprintln!("canble: advertising as {name} on {} ({addr})", adapter.name());
 
-    let adv = Advertisement {
-        advertisement_type: AdvType::Peripheral,
-        service_uuids: [SERVICE].into_iter().collect(),
-        local_name: Some(name.clone()),
-        discoverable: Some(true),
-        ..Default::default()
-    };
-    let _adv = adapter.advertise(adv).await?;
+    let mut adv = advertise(&adapter, &name).await?;
     let app = Application {
         services: vec![Service {
             uuid: SERVICE,
             primary: true,
-            characteristics: vec![read_char(CH_STATUS, 0, ctx.clone()), read_char(CH_LIVE, 1, ctx.clone()), cmd_char(ctx.clone())],
+            characteristics: vec![
+                read_char(CH_STATUS, 0, ctx.clone()),
+                read_char(CH_LIVE, 1, ctx.clone()),
+                cmd_char(ctx.clone()),
+                read_char(CH_MARKS, 2, ctx.clone()),
+            ],
             ..Default::default()
         }],
         ..Default::default()
     };
     let _app = adapter.serve_gatt_application(app).await?;
 
-    // keep running while the adapter is healthy; forget per-device state now and then
+    // The controller stops advertising when a phone connects, and the kernel
+    // only resumes after a disconnect: register the advertisement again so
+    // more phones can find and connect to the logger.
+    let mut connected = 0;
+    let mut tick = 0u32;
     loop {
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        if !adapter.is_powered().await.unwrap_or(false) {
-            return Err(bluer::Error { kind: bluer::ErrorKind::NotReady, message: "adapter powered off".into() });
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        tick += 1;
+        let n = connected_count(&adapter).await;
+        if n > connected {
+            drop(adv);
+            adv = advertise(&adapter, &name).await?;
         }
-        let mut s = ctx.snapshots.lock().unwrap();
-        if s.len() > 32 {
-            s.clear();
+        connected = n;
+        if tick.is_multiple_of(10) {
+            if !adapter.is_powered().await.unwrap_or(false) {
+                return Err(bluer::Error { kind: bluer::ErrorKind::NotReady, message: "adapter powered off".into() });
+            }
+            // forget per-device state now and then
+            if n == 0 || ctx.snapshots.lock().unwrap().len() > 64 {
+                ctx.snapshots.lock().unwrap().clear();
+                ctx.pending.lock().unwrap().clear();
+                ctx.last_result.lock().unwrap().clear();
+            }
+        }
+    }
+}
+
+async fn connected_count(adapter: &bluer::Adapter) -> usize {
+    let mut n = 0;
+    for a in adapter.device_addresses().await.unwrap_or_default() {
+        if let Ok(d) = adapter.device(a) {
+            n += d.is_connected().await.unwrap_or(false) as usize;
+        }
+    }
+    n
+}
+
+/// Connectable advertising every ~100 ms so a phone finds the logger within a
+/// fraction of a second (the BlueZ default is up to 1.28 s). The interval is an
+/// experimental BlueZ property (bluetoothd -E); without it, or if the kernel
+/// refuses it, advertise with the defaults.
+async fn advertise(adapter: &bluer::Adapter, name: &str) -> bluer::Result<bluer::adv::AdvertisementHandle> {
+    let base = Advertisement {
+        advertisement_type: AdvType::Peripheral,
+        service_uuids: [SERVICE].into_iter().collect(),
+        local_name: Some(name.to_string()),
+        discoverable: Some(true),
+        ..Default::default()
+    };
+    let fast = Advertisement { min_interval: Some(Duration::from_millis(100)), max_interval: Some(Duration::from_millis(150)), ..base.clone() };
+    match adapter.advertise(fast).await {
+        Ok(h) => Ok(h),
+        Err(e) => {
+            eprintln!("canble: fast advertising refused ({e}), using the default interval");
+            adapter.advertise(base).await
         }
     }
 }
@@ -334,13 +432,11 @@ fn main() {
     }
     let ctx = Arc::new(Ctx {
         ctl: ctl_path,
-        // control_pin also guards sending over Wi-Fi; ble_pin is the older name
-        pin: cfg.get("control_pin").or(cfg.get("ble_pin")).map(str::to_string),
         ssid: cfg.str_or("wifi_ssid", "ET-18"),
         ap_ip: cfg.str_or("wifi_ip", "192.168.4.1"),
         snapshots: Mutex::new(HashMap::new()),
         pending: Mutex::new(HashMap::new()),
-        last_result: Mutex::new(String::new()),
+        last_result: Mutex::new(HashMap::new()),
     });
     let name = cfg.str_or("ble_name", "");
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -349,10 +445,12 @@ fn main() {
             if let Some(c) = cmd {
                 println!("command: {}", handle_line(&ctx, &c).await);
             }
-            let s = status_bytes(&ctx).await;
+            let s = status_bytes(&ctx, Address::any()).await;
             println!("status ({} bytes): {}", s.len(), String::from_utf8_lossy(&s));
             let l = live_bytes(&ctx).await;
             println!("live ({} bytes): {}", l.len(), String::from_utf8_lossy(&l));
+            let m = marks_bytes(&ctx).await;
+            println!("marks ({} bytes): {}", m.len(), String::from_utf8_lossy(&m));
         });
         return;
     }

@@ -12,9 +12,7 @@ wifi_password = change-me-please
 #   wpa_passphrase ET-18 'the password'   (or see README)
 #wifi_psk = 0123...
 
-# PIN for sending CAN frames and other commands from the app
-#control_pin = 1234
-
 # SSH root password. Without it, root has no password (SSH only with a key
-# in authorized_keys next to this file).
+# in authorized_keys next to this file). The build stops if there is neither.
+# GitHub Actions: put the keys in the secret CANLOGGER_AUTHORIZED_KEYS.
 #root_password = something-long

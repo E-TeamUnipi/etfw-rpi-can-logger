@@ -14,6 +14,8 @@ pub struct Queued {
     pub buf: AlignedBuf,
     /// Last block before a power-fail hold.
     pub pf: bool,
+    /// Block number in this run of canlogd (stream cursors).
+    pub ordinal: u64,
 }
 
 /// Finished blocks waiting for the writer, plus a free list. The number of
@@ -58,8 +60,8 @@ impl Pipeline {
         AlignedBuf::block()
     }
 
-    pub fn submit(&self, buf: AlignedBuf, pf: bool) {
-        self.queue.lock().unwrap().push_back(Queued { buf, pf });
+    pub fn submit(&self, buf: AlignedBuf, pf: bool, ordinal: u64) {
+        self.queue.lock().unwrap().push_back(Queued { buf, pf, ordinal });
         self.cv.notify_one();
     }
 
@@ -127,6 +129,7 @@ fn open_target(path: &PathBuf, shared: &Shared) -> std::io::Result<Target> {
     );
     shared.ring_blocks.store(n, Relaxed);
     shared.session_base.store(session_base, Relaxed);
+    shared.ring_id.store(ring_id, Relaxed);
     shared.head_seq.store(next_seq, Relaxed);
     Ok(Target { dev: ring.store, next_seq, session_base, ring_id, n })
 }
@@ -214,8 +217,12 @@ pub fn run(path: PathBuf, pipe: Arc<Pipeline>, shared: Arc<Shared>) {
         let hit_pf = batch.iter().any(|b| b.pf);
 
         let pos = t.next_seq % t.n;
-        for (i, b) in batch.iter_mut().enumerate() {
-            seal_block_for(&mut b.buf, t.next_seq + i as u64, t.session_base, t.ring_id);
+        {
+            let mut runs = shared.runs.lock().unwrap();
+            for (i, b) in batch.iter_mut().enumerate() {
+                seal_block_for(&mut b.buf, t.next_seq + i as u64, t.session_base, t.ring_id);
+                runs.add(b.ordinal, t.next_seq + i as u64);
+            }
         }
         let mut ok = false;
         for attempt in 0..3 {

@@ -165,14 +165,15 @@
   };
   Object.defineProperty(navigator, 'bluetooth', { value: bluetooth, configurable: true });
 
-  // events from native: {type: 'disconnected'|'value', id, service, char, value}
+  // events from native: {type: 'disconnected'|'value', id, reason, service, char, value}
   window.__canlogBLE = ev => {
     const d = devices.get(ev.id);
     if (!d) return;
     if (ev.type === 'disconnected') {
       if (!d.gatt.connected) return;
       d.gatt.connected = false;
-      d.dispatchEvent(new Event('gattserverdisconnected'));
+      // non-standard: why CoreBluetooth dropped the link (logger.js shows it)
+      d.dispatchEvent(Object.assign(new Event('gattserverdisconnected'), { reason: ev.reason || undefined }));
     } else if (ev.type === 'value') {
       const c = chars.get(key(ev.id, ev.service, ev.char));
       if (!c) return;

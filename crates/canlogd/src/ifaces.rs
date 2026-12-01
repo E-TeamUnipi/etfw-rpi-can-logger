@@ -16,7 +16,7 @@ pub struct Iface {
     pub present: bool,
     pub state: u8,
     pub config_error: Option<String>,
-    /// `can.<x>.tx = 1`: frames may be sent from the app.
+    /// Frames may be sent from the app (over Wi-Fi); `can.<x>.tx = 0` forbids it.
     pub tx_allowed: bool,
     /// Switched out of listen-only for sending.
     pub tx_mode: bool,
@@ -127,7 +127,7 @@ fn configure(cfg: &Config, name: &str, id: &Identity, tx_mode: bool) -> (IfaceIn
         listen_only: flag("listen_only", true) && !tx_mode,
     };
     info.fd = info.dbitrate > 0;
-    let tx_allowed = flag("tx", false);
+    let tx_allowed = flag("tx", true);
 
     if id.virtual_if {
         // vcan / vxcan: no bit timing

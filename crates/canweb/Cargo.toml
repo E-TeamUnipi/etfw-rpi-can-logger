@@ -1,6 +1,6 @@
 [package]
 name = "canweb"
-description = "HTTP status page, live view and log downloads for the CAN logger"
+description = "HTTP API for the CAN logger app: status, live data, commands, log downloads"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -83,6 +83,7 @@ if [ $MODE = docker ]; then
 	[ -t 1 ] && TTY=-t
 	docker run --rm -i $TTY -v $VOL:/br \
 		-e CANLOGGER_CACHE=/br/cache -e CANLOGGER_OUT=/br/output-$BOARD -e CANLOGGER_IN_DOCKER=1 \
+		-e CANLOGGER_ALLOW_NO_SSH \
 		$IMAGE sh /br/src/scripts/build-image.sh --native ${CLEAN:+--clean} ${JOBS:+-j $JOBS} $BOARD "$@"
 
 	if [ $# -eq 0 ]; then

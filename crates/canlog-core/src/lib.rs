@@ -4,8 +4,10 @@
 pub mod config;
 pub mod export;
 pub mod format;
+pub mod marks;
 pub mod proto;
 pub mod ring;
+pub mod stream;
 pub mod timefmt;
 
 /// Nanoseconds of CLOCK_BOOTTIME (monotonic, includes suspend).

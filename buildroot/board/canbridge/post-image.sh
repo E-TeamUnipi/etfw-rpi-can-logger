@@ -11,7 +11,7 @@ LOCAL_CONF="${BOARD_DIR}/../canlogger/local.conf"
 
 # bridge.conf on the boot partition: the repo's defaults plus the hotspot
 # keys from local.conf (later keys win). The logger's wifi_ip is the bridge's
-# logger_ip. Nothing else (PIN, root password) is copied.
+# logger_ip. Nothing else (root password) is copied.
 CONF_OUT="${BINARIES_DIR}/rpi-firmware/bridge.conf"
 mkdir -p "${BINARIES_DIR}/rpi-firmware"
 cp "${BOARD_DIR}/bridge.conf" "${CONF_OUT}"

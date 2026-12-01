@@ -10,4 +10,6 @@ if ! wait_for /sys/class/bluetooth/hci0 8; then
 	sleep 10
 	exit 1
 fi
-/usr/libexec/canlogger/run bluetoothd /usr/libexec/bluetooth/bluetoothd -n
+# -E: experimental D-Bus properties, for the advertising interval canble asks
+# for (MinInterval/MaxInterval); canble falls back to the default without it
+/usr/libexec/canlogger/run bluetoothd /usr/libexec/bluetooth/bluetoothd -n -E

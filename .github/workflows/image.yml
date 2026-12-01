@@ -32,15 +32,21 @@ jobs:
           key: buildroot-${{ matrix.board }}-${{ hashFiles('buildroot/configs/*', 'buildroot/board/**', 'Cargo.lock') }}
           restore-keys: buildroot-${{ matrix.board }}-
       # Wi-Fi/root passwords: repository secret CANLOGGER_LOCAL_CONF holds a
-      # local.conf (see buildroot/board/canlogger/local.conf.example)
+      # local.conf (see buildroot/board/canlogger/local.conf.example).
+      # SSH public keys: secret CANLOGGER_AUTHORIZED_KEYS. The build fails
+      # when there is neither a root_password nor a key.
       - name: Local settings
         env:
           LOCAL_CONF: ${{ secrets.CANLOGGER_LOCAL_CONF }}
+          AUTHORIZED_KEYS: ${{ secrets.CANLOGGER_AUTHORIZED_KEYS }}
         run: |
           if [ -n "$LOCAL_CONF" ]; then
             printf '%s\n' "$LOCAL_CONF" > buildroot/board/canlogger/local.conf
           else
             echo "::warning::CANLOGGER_LOCAL_CONF secret not set: default Wi-Fi password, no root password"
+          fi
+          if [ -n "$AUTHORIZED_KEYS" ]; then
+            printf '%s\n' "$AUTHORIZED_KEYS" > buildroot/board/canlogger/authorized_keys
           fi
       - run: scripts/build-image.sh --native ${{ matrix.board }}
       - run: xz -T0 -k output-${{ matrix.board }}/images/sdcard.img

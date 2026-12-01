@@ -5,7 +5,7 @@
 //!
 //!   canring <device|image> info
 //!   canring <device|image> list [--json]
-//!   canring <device|image> export <session|last> [--format candump|asc] [-o FILE] [--from S] [--to S]
+//!   canring <device|image> export <session|last> [--format candump|asc|raw] [-o FILE] [--from S] [--to S]
 //!   canring <device|image> dump <session|last>      # non-frame records, for debugging
 //!   canring <image> create <size MiB>                # make an empty ring file for testing
 
@@ -18,7 +18,7 @@ use std::process::exit;
 
 fn usage() -> ! {
     eprintln!(
-        "usage:\n  canring <dev> info\n  canring <dev> list [--json]\n  canring <dev> export <id|last> [--format candump|asc] [-o FILE] [--from SEC] [--to SEC] [--iface NAME]\n  canring <dev> dump <id|last>\n  canring <file> create <MiB>"
+        "usage:\n  canring <dev> info\n  canring <dev> list [--json]\n  canring <dev> export <id|last> [--format candump|asc|raw] [-o FILE] [--from SEC] [--to SEC] [--iface NAME]\n  canring <dev> dump <id|last>\n  canring <file> create <MiB>"
     );
     exit(2)
 }
@@ -125,7 +125,7 @@ fn run(path: &Path, cmd: &str, rest: &[String]) -> io::Result<()> {
                     n
                 }
             };
-            eprintln!("{n} frames");
+            eprintln!("{n} {}", if fmt == Format::Raw { "blocks" } else { "frames" });
         }
         _ => usage(),
     }

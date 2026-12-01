@@ -1,10 +1,9 @@
 #!/bin/sh
 # Run the logger stack with simulated CAN traffic.
 #   Linux: natively.  macOS (or --docker): in a Linux container.
-# Status page and API on http://127.0.0.1:8080. For the analysis app, serve
-# webapp/ locally (webapp/build.sh once, then e.g.
-# `python3 -m http.server 8000 -d webapp`) and open http://localhost:8000.
-# The simulated logger allows sending (PIN 1234).
+# API on http://127.0.0.1:8080. For the app, serve webapp/ locally
+# (webapp/build.sh once, then e.g. `python3 -m http.server 8000 -d webapp`),
+# open http://localhost:8000 and connect over Wi-Fi to 127.0.0.1:8080.
 set -e
 cd "$(dirname "$0")/.."
 
@@ -22,8 +21,9 @@ if [ "$1" = --docker ] || [ "$(uname -s)" != Linux ]; then
 			cargo build --release -p canlogd -p canweb -p canlog-core
 			W=/tmp/sim; mkdir -p $W
 			/target/release/canring $W/ring.img create 256
-			printf "device_name = CAN logger (simulated)\napp_origin = http://localhost:8000, https://e-teamunipi.github.io\ncontrol_pin = 1234\n" > $W/logger.conf
-			/target/release/canlogd --sim -c $W/logger.conf -r $W/ring.img -s $W/ctl.sock &
+			truncate -s 1M $W/marks.img
+			printf "device_name = CAN logger (simulated)\napp_origin = http://localhost:8000, https://e-teamunipi.github.io\n" > $W/logger.conf
+			/target/release/canlogd --sim -c $W/logger.conf -r $W/ring.img -m $W/marks.img -s $W/ctl.sock &
 			sleep 0.5
 			echo "open http://127.0.0.1:8080  (Ctrl-C to stop)"
 			exec /target/release/canweb -c $W/logger.conf -r $W/ring.img -s $W/ctl.sock -l 0.0.0.0:8080'
@@ -33,8 +33,9 @@ cargo build --release -p canlogd -p canweb -p canlog-core
 W=${TMPDIR:-/tmp}/canlogger-sim
 mkdir -p "$W"
 [ -f "$W/ring.img" ] || ./target/release/canring "$W/ring.img" create 256
-[ -f "$W/logger.conf" ] || printf 'device_name = CAN logger (simulated)\napp_origin = http://localhost:8000, https://e-teamunipi.github.io\ncontrol_pin = 1234\n' > "$W/logger.conf"
-./target/release/canlogd --sim -c "$W/logger.conf" -r "$W/ring.img" -s "$W/ctl.sock" &
+[ -f "$W/marks.img" ] || truncate -s 1M "$W/marks.img"
+[ -f "$W/logger.conf" ] || printf 'device_name = CAN logger (simulated)\napp_origin = http://localhost:8000, https://e-teamunipi.github.io\n' > "$W/logger.conf"
+./target/release/canlogd --sim -c "$W/logger.conf" -r "$W/ring.img" -m "$W/marks.img" -s "$W/ctl.sock" &
 LOGGER=$!
 trap 'kill $LOGGER 2>/dev/null' EXIT INT TERM
 sleep 0.5

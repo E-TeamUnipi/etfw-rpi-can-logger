@@ -25,10 +25,16 @@ pub enum Command {
     /// Stream status once per second.
     Subscribe,
     /// Wall-clock time from a phone/browser.
+    /// Wall-clock time from a phone, browser or laptop. The session's first
+    /// sync is always taken; after that at most one per 10 s (the rest are
+    /// ignored), so no client can flood the log.
     Timesync {
         utc_ms: i64,
         #[serde(default)]
         source: Option<String>,
+        /// Who synced (person or device name, up to 32 bytes), shown in status.
+        #[serde(default)]
+        by: Option<String>,
     },
     /// Name the current session.
     Name { name: String },
@@ -44,7 +50,15 @@ pub enum Command {
     /// Every received frame as binary records, until the client disconnects.
     /// A slow client loses batches rather than slowing the logger.
     Stream,
-    /// Send one frame. Only on interfaces with `can.<x>.tx = 1`. The first
+    /// Stream v2 (see canlog_core::stream): every record of the ring with
+    /// cursors, watermarks and marks. `from` resumes at a cursor
+    /// (`<boot_id>:<ordinal>:<index>` or `seq:<seq>:<index>`); without it
+    /// the stream starts at the open block.
+    Stream2 {
+        #[serde(default)]
+        from: Option<String>,
+    },
+    /// Send one frame (not on interfaces with `can.<x>.tx = 0`). The first
     /// send switches the interface out of listen-only (it then ACKs frames)
     /// with one-shot transmission, and it stays that way until `tx_mode`
     /// turns it off or the logger restarts.
@@ -63,6 +77,15 @@ pub enum Command {
     },
     /// Switch an interface between normal (TX) mode and listen-only.
     TxMode { iface: String, on: bool },
+    /// Store a mark as an ett annotation (see canlogd/src/marks.rs for the
+    /// fields of `mark`). Idempotent by `mark.id`.
+    Annotate { mark: serde_json::Value },
+    /// A day's marks (default: today, UTC), the current values on the
+    /// session and the day, and the presets from logger.conf.
+    Annotations {
+        #[serde(default)]
+        day: Option<String>,
+    },
 }
 
 /// Binary stream record, little endian: `ts_ns i64` (Unix time when the

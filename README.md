@@ -12,8 +12,8 @@ can send frames.
           control socket│  │power-fail GPIO (12 V comparator)
                         ▼
        canweb (Wi-Fi ET-18, http://192.168.4.1)     canble (Bluetooth LE)
-       status page + API: status, frame stream,     status · ~1 Hz live data ·
-       downloads, commands, sending                 commands, sending
+       HTTP API: status, frame stream,              status · ~1 Hz live data ·
+       downloads, commands, sending                 commands (no sending)
                         ▲                                ▲
                         └──────── webapp/ ───────────────┘
               analysis app (PWA on GitHub Pages, works offline):
@@ -24,7 +24,7 @@ can send frames.
 |---|---|
 | `crates/canlog-core` | On-disk ring format, head search, session list, candump/ASC export, `canring` CLI |
 | `crates/canlogd` | The logger. The only process that writes to the ring. |
-| `crates/canweb` | Status page on the hotspot, and the HTTP API the app uses (CORS for the app's origin) |
+| `crates/canweb` | The HTTP API the app uses on the hotspot (CORS for the app's origin) |
 | `crates/canble` | BLE GATT service: status and live data at 1 Hz, time sync, commands, Wi-Fi on/off |
 | `crates/canlog-dbc` | DBC parser, signal decoder/encoder (multiplexing, CAN FD, float signals) |
 | `crates/canlog-analysis` | Frame timing on the wire, log import, bus load, response-time analysis, plot series |
@@ -101,36 +101,43 @@ BOOT_UART=0
 ## 2. First boot
 
 1. On first boot, the logger creates partition 3 (the raw ring) in the free
-   space of the card and formats it. Every later boot finds the newest
+   space of the card, and partition 4 (16 MiB, for marks) at its end, and
+   formats them. Every later boot finds the newest
    block in a few milliseconds and continues after it.
 2. The Wi-Fi hotspot `ET-18` comes up (password from `local.conf`, below),
    and the BLE service advertises as `CANLog-XXXX`.
-3. Join the hotspot and open **http://192.168.4.1** (any `http://` address
-   works) for the status page, or use the app (section 5). Both sync the
-   logger's clock from your phone automatically.
+3. Join the hotspot and connect from the app (section 5), or connect over
+   Bluetooth. The app syncs the logger's clock from your phone
+   automatically. The logger serves no page of its own: http://192.168.4.1
+   only links to the app.
 
-### Passwords and PINs stay out of git
+### Passwords stay out of git
 
 Secrets go in `buildroot/board/canlogger/local.conf`, which git ignores.
 Copy `local.conf.example` and fill it in before building:
 
 ```
 wifi_password = ...          # or wifi_psk = <64 hex digits>
-control_pin = ...            # needed for sending frames and BLE commands
 root_password = ...          # SSH; hashed into /etc/shadow at build time
 ```
 
 The `logger.conf` keys in it are appended to the `logger.conf` on the boot
-partition. Without `root_password`, root has no password and SSH works only
-with a key in `buildroot/board/canlogger/authorized_keys` (also ignored by
-git). Without `wifi_password` the Wi-Fi password is `canlogger`.
+partition. Without `wifi_password` the Wi-Fi password is `canlogger`.
+
+SSH keys go in `buildroot/board/canlogger/authorized_keys` (also ignored by
+git), or in `authorized_keys` on the card's boot partition, next to
+`logger.conf`: both are read at boot. Without `root_password`, root has no
+password and SSH needs a key. The build stops if there is neither a
+`root_password` nor an `authorized_keys` (set `CANLOGGER_ALLOW_NO_SSH=1` to
+build anyway).
 
 `wifi_psk` is the hashed form of the Wi-Fi password (`wpa_passphrase ET-18
 'password'` prints it). It hides the readable password, but it is still the
 network key: anyone who has it can join.
 
 For images built by GitHub Actions, store the content of your `local.conf`
-as the repository secret `CANLOGGER_LOCAL_CONF`.
+as the repository secret `CANLOGGER_LOCAL_CONF`, and your public keys as
+`CANLOGGER_AUTHORIZED_KEYS`.
 
 You can also edit `logger.conf` on the card itself. For SSH, run
 `ssh root@192.168.4.1`.
@@ -142,21 +149,23 @@ the card in any computer, edit the file, and power-cycle the Pi.
 
 The main settings are:
 
+- `car`: which car the logger is in (`car = et19`). Every session records
+  it, along with the Pi's serial number, the logger's identity.
 - `can.bitrate`, `can.dbitrate`: defaults for every adapter.
 - `can.<serial|usb-port|ifname>.bitrate / .label`: per-adapter settings. The
-  web page shows each adapter's serial number and USB port, so you can pin a
+  app shows each adapter's serial number and USB port, so you can pin a
   physical port or a specific adapter to a bus.
 - `can.listen_only = 1` (the default): the logger never transmits or ACKs.
   Leave this on in a car.
 - `powerfail_gpio`: the GPIO wired to your 12 V comparator (see below).
 - `wifi = on|off`: with `off`, the hotspot only starts when you switch it on
   over Bluetooth.
-- `control_pin`: Bluetooth commands and sending frames (Wi-Fi or Bluetooth)
-  must carry this PIN. Sending is refused while no PIN is set.
-- `can.<serial|usb-port|ifname>.tx = 1`: allow sending frames on that
+- `can.<serial|usb-port|ifname>.tx = 0`: forbid sending frames on that
   adapter (see "Sending frames").
 - `app_origin`: web pages allowed to call the HTTP API from a browser (the
   app's GitHub Pages address).
+- `marks`: the mark presets the app offers (`marks = tyres`). Over SSH,
+  `marks-presets tyres car_weight` changes them at once, no restart.
 
 The file itself documents every key.
 
@@ -164,10 +173,17 @@ The file itself documents every key.
 
 - **The app** (section 5): "Open in app" on a recorded session, or download
   it as a file.
-- **Hotspot web page.** Each session has **candump .log** and **Vector .asc**
-  downloads, gzip-compressed by default, with an optional "last N minutes"
-  range. candump logs open in can-utils, python-can, SavvyCAN and cantools.
-  ASC opens in CANalyzer/CANoe, python-can and asammdf.
+- **Downloads** (in the app's Logger tab, over Wi-Fi). Each session has
+  **candump .log** and **Vector .asc** downloads, gzip-compressed by default,
+  with an optional "last N minutes" range. candump logs open in can-utils,
+  python-can, SavvyCAN and cantools. ASC opens in CANalyzer/CANoe,
+  python-can and asammdf. ASC files start with a `// logger:` comment
+  (serial, car, ring id, session), and every download carries the same in
+  `X-Canlogger-*` headers.
+- **Raw `.clr`** (`fmt=raw`, or `canring ... export last -f raw`). This is the
+  session's own records: every frame, clock sync, bus event and mark, plus
+  the logger's identity, in the stream v2 format (section 8). It's the file
+  for ett. candump and ASC hold only frames, already converted to wall time.
 - **Card in a laptop (Linux).** Build `canring` with
   `cargo build --release -p canlog-core`, then:
   ```sh
@@ -192,8 +208,8 @@ It then works offline.
   You get every frame live, session downloads, "Open in app" and sending.
   On macOS also allow Chrome under System Settings → Privacy & Security →
   Local Network (and Bluetooth).
-- **Bluetooth:** status, ~1 Hz snapshots of the last frame per id, commands,
-  sending.
+- **Bluetooth:** status, ~1 Hz snapshots of the last frame per id, commands
+  (not sending). No pairing; several phones can be connected at once.
 - **Log files:** candump `.log` or Vector `.asc`, optionally `.gz`. They are
   read in the browser and never uploaded.
 
@@ -225,15 +241,50 @@ It then works offline.
 | Browser | Log files, analysis, plots | Bluetooth | Wi-Fi to the logger |
 |---|---|---|---|
 | Chrome / Edge (Android, desktop) | yes | yes | yes |
-| Safari (Mac), iPhone | yes (install to Home Screen) | no | no: use http://192.168.4.1, download, then open the file |
+| Safari (Mac), iPhone | yes (install to Home Screen) | no | no: use the iOS app or Chrome |
 | Bluefy (iPhone) | yes | yes | no |
 | iOS app (`ios/`, TestFlight) | yes | yes | yes |
 
+### Marks
+
+The Logger tab has a **Marks** panel, over Wi-Fi and Bluetooth:
+
+- **Values** on the running session or on today (UTC):
+  - each preset from `marks =` gets its own field;
+  - any `key=value` works too.
+  - Values are typed as `ett mark set` types them: `290` is a number, `'290'`
+    is text.
+  - The current values show as chips, and × clears one.
+- **Events:** start one now and stop it later. It is saved as `event:<name>`
+  over that stretch of time. × removes it.
+- Your name is asked once per device and goes on every mark.
+- Several people can mark at once. Nothing is ever edited: each mark is a new
+  record, and the latest one wins.
+
+The logger stores each mark as an **ett annotation** (the record `ett mark`
+writes) on partition 4. `ett pull --logger <address>` copies them into the
+ett store. A mark on the session is written with the session's start and the
+time of the mark as its interval, because the recording's end isn't known
+yet; `ett pull` gives it the recording's interval. Marks need the logger's
+clock, which the app sets when it connects. `can=` is refused: set it with
+`ett mark`, which pins the DBC version.
+
+Each mark also goes into the CAN log as a text marker (`tyres=wet (session,
+Anna)`), so ASC exports show it.
+
+API: `GET /api/annotations[?day=YYYY-MM-DD]` lists a day's records, the
+current values and the presets. `POST /api/annotations` takes
+`{id, author, op, on, attrs | keys | kind, name, t0_ms, t1_ms | ref}`, with
+the fields described in `crates/canlogd/src/marks.rs`. Over Bluetooth the
+same goes through the command characteristic (`{"cmd":"annotate","mark":…}`)
+and the marks characteristic `6e7c0005`.
+
 ### Sending frames
 
-Sending is allowed only on adapters with `can.<id>.tx = 1`, and only with
-the `control_pin`. The logger is listen-only by default: it never transmits
-or ACKs.
+Sending works over Wi-Fi on every adapter, unless `can.<id>.tx = 0`.
+Joining the hotspot (its password) is the access control. Over Bluetooth,
+which anyone in range can connect to, sending is refused. The logger is
+listen-only until something is sent: it never transmits or ACKs.
 
 - The first frame sent on an adapter switches it out of listen-only, in
   one-shot mode (no automatic retransmission). From then on it **ACKs every
@@ -295,7 +346,7 @@ python3 -m http.server 8000 -d webapp    # http://localhost:8000
 scripts/run-sim.sh                       # simulated logger on :8080 (Docker on macOS)
 ```
 
-In the app, connect over Wi-Fi to `127.0.0.1:8080` (PIN `1234`). DBCs
+In the app, connect over Wi-Fi to `127.0.0.1:8080`. DBCs
 matching the simulated traffic are in `crates/canlogd/testdata/`
 (profiles "Powertrain (simulated)" and "Body (simulated)").
 
@@ -354,11 +405,37 @@ Put the hold-up on the **12 V side**, before the 5 V converter:
 - **Readers** (web, CLI) open the partition read-only and enumerate sessions
   by binary search on the session id. A 30 GB ring lists instantly.
 - **When the ring is full**, the oldest data is overwritten.
+- **Time.** Records carry boot-clock time (nanoseconds since power-on), which
+  needs no RTC. Each clock sync writes a TIMESYNC record: offset, source,
+  and who synced. A session's wall time is boot time plus the offset of its
+  **first** sync, so its start time and file name never move. The block
+  headers carry that offset, and later syncs only record drift. Before the
+  first sync a session has no wall time: the Pi has no RTC, so after power-on
+  that lasts until a phone, browser or `ett add --follow` syncs it. After the
+  first sync, the logger accepts at most one sync per 10 s, so no client can
+  flood the log.
+- **Identity.** A session is identified by (logger serial, ring id, session
+  id), all three in every session (META records after SESSION and in every
+  checkpoint) and in the stream.
+- **Stream v2** (`GET /api/stream2`) sends the ring's records as they arrive,
+  framed as `kind u8 · len u32 · body`: 'H' (identity, JSON), 'C' (records of
+  one block, ring encoding), 'W' (watermark, ~4/s) and 'A' (a mark, JSON).
+  The layout is documented in `crates/canlog-core/src/stream.rs`. Each record
+  has a cursor (boot id, block ordinal, index). A client that falls behind,
+  or reconnects with `?from=<cursor>` (or `?from=seq:<seq>:<index>` after
+  the logger restarted), gets the gap from the logger's memory (the last
+  ~256 blocks) or from the card. A raw `.clr` download is the same messages
+  without watermarks. The old `/api/stream` (frames only) stays for the
+  app's live view.
+- **Marks** live on their own ring, partition 4 (16 MiB). It has the same
+  superblock as the CAN ring, then one JSON record per 4 KiB block with a
+  CRC. It holds 4095 marks; past that the oldest is overwritten. All of it is
+  read into memory at start, in the background.
 
 ## 9. Trying it without hardware
 
 ```sh
-scripts/run-sim.sh      # simulated CAN traffic, web page/API on :8080 (Docker on macOS)
+scripts/run-sim.sh      # simulated CAN traffic, API on :8080 (Docker on macOS)
 cargo test              # ring format, exports, DBC, analysis (canlog-core/canlogd need Linux)
 ```
 
@@ -370,7 +447,6 @@ The following has been **tested on a PC**:
   recording)
 - ring wrap with concurrent readers
 - power-fail hold (simulated)
-- the web UI
 - the app over Wi-Fi against the simulator (headless Chrome): live stream,
   DBC decoding, plots, bus load, response time, sending, session import
 - the BLE payloads

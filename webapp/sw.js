@@ -2,7 +2,7 @@
 // Network first (to pick up new versions when online), cache as fallback.
 // Only the app's own files: requests to the logger are never touched.
 // Bump VERSION when the file list changes.
-const VERSION = 'canlog-v4';
+const VERSION = 'canlog-v6';
 const FILES = [
   './', './index.html', './app.css', './manifest.webmanifest', './icon.svg', './icon-192.png', './icon-512.png',
   './vendor/uPlot.iife.min.js', './vendor/uPlot.min.css',
@@ -10,7 +10,7 @@ const FILES = [
   './js/main.js', './js/ui.js', './js/store.js', './js/engine.js', './js/worker.js', './js/logger.js',
   './js/profiles.js', './js/dataset.js', './js/chart.js',
   './js/views/logger.js', './js/views/data.js', './js/views/buses.js', './js/views/analysis.js',
-  './js/views/plots.js', './js/views/send.js',
+  './js/views/plots.js', './js/views/send.js', './js/views/marks.js',
 ];
 
 // Each file on its own: one missing file must not stop the update (an old

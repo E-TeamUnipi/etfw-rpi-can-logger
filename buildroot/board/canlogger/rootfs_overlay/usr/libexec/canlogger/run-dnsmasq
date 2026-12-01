@@ -1,6 +1,6 @@
 #!/bin/sh
 # DHCP + DNS for hotspot clients. Every name resolves to the logger, so
-# http://anything/ opens the status page. --local makes every other record
+# http://anything/ links to the app. --local makes every other record
 # type (AAAA, HTTPS, ...) an empty answer: without it dnsmasq REFUSES them,
 # and clients that query A, AAAA and HTTPS together (Apple, Chrome) give up
 # on the name.

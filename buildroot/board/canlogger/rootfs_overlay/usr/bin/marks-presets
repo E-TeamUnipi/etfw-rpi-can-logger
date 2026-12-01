@@ -1,0 +1,28 @@
+#!/bin/sh
+# Show or change the mark presets the app offers (marks = ... in /boot/logger.conf).
+#   marks-presets                     show them
+#   marks-presets tyres car_weight    replace them (names: a letter, then letters, digits, _ or .)
+# Takes effect at once: the logger reads the list on every request.
+CONF=/boot/logger.conf
+if [ $# -eq 0 ]; then
+	. /usr/libexec/canlogger/functions
+	echo "presets: $(conf marks tyres)"
+	exit 0
+fi
+for k in "$@"; do
+	case "$k" in
+	[A-Za-z]*) ;;
+	*) echo "bad name: $k" >&2; exit 1 ;;
+	esac
+	case "$k" in
+	*[!A-Za-z0-9_.]*) echo "bad name: $k" >&2; exit 1 ;;
+	esac
+done
+list=$(echo "$*" | sed 's/ /, /g')
+mount -o remount,rw /boot || exit 1
+trap 'sync; mount -o remount,ro /boot' EXIT
+# every earlier marks line goes (local.conf overrides are appended at the end)
+sed -i '/^[[:space:]]*marks[[:space:]]*=/d' "$CONF"
+[ -z "$(tail -c 1 "$CONF")" ] || echo >> "$CONF"
+echo "marks = $list" >> "$CONF"
+echo "presets: $list"

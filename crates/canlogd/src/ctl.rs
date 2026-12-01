@@ -42,6 +42,20 @@ fn stream(mut w: UnixStream, shared: Arc<Shared>) {
     shared.stream_count.fetch_sub(1, Relaxed);
 }
 
+/// "tyres=wet (session, Anna)" for the CAN log's own marker records.
+fn marker_text(m: &serde_json::Value) -> Option<String> {
+    let who = m["author"].as_str().unwrap_or("");
+    let on = if m["on_kind"] == "recording" { "session" } else { m["on_kind"].as_str().unwrap_or("") };
+    let what = match m["op"].as_str()? {
+        "set" => m["attrs"].as_object()?.iter().map(|(k, v)| format!("{k}={}", v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect::<Vec<_>>().join(" "),
+        "unset" => format!("unset {}", m["keys"].as_array()?.iter().filter_map(|k| k.as_str()).collect::<Vec<_>>().join(" ")),
+        "add" => format!("{}:{} {}..{}", m["kind"].as_str()?, m["name"].as_str()?, m["t0"].as_str()?.get(11..19)?, m["t1"].as_str()?.get(11..19)?),
+        "rm" => format!("removed {}", m["target"].as_str()?),
+        _ => return None,
+    };
+    Some(if on.is_empty() { format!("{what} ({who})") } else { format!("{what} ({on}, {who})") })
+}
+
 fn client(conn: UnixStream, shared: Arc<Shared>, tx: Sender<Request>) {
     let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
     let Ok(mut w) = conn.try_clone() else { return };
@@ -69,8 +83,30 @@ fn client(conn: UnixStream, shared: Arc<Shared>, tx: Sender<Request>) {
                 }
             }
             Ok(Command::Stream) => return stream(w, shared),
+            Ok(Command::Stream2 { from }) => return crate::stream::serve(w, shared, from),
             Ok(Command::SimPowerfail { .. }) if !shared.sim => err("only available with --sim").to_string(),
             Ok(Command::Name { name }) if name.len() > 200 => err("name too long").to_string(),
+            Ok(Command::Annotate { mark }) => match crate::marks::annotate(&shared, &mark) {
+                Ok(r) => {
+                    // also a text marker in the CAN log, so exports show it
+                    if r["duplicate"] != true {
+                        if shared.stream2_count.load(Relaxed) > 0 {
+                            let m = canlog_core::stream::json_msg(canlog_core::stream::ANNOTATION, &r["mark"]);
+                            crate::stream::broadcast(&shared, std::sync::Arc::new(m));
+                        }
+                        if let Some(text) = marker_text(&r["mark"]) {
+                            let _ = tx.send(Request { cmd: Command::Mark { text }, reply: None });
+                            shared.wake();
+                        }
+                    }
+                    r.to_string()
+                }
+                Err(e) => err(e).to_string(),
+            },
+            Ok(Command::Annotations { day }) => {
+                let cfg = canlog_core::config::Config::load(&shared.config_path);
+                crate::marks::list(&shared, &cfg, day.as_deref()).to_string()
+            }
             Ok(cmd @ (Command::Send { .. } | Command::TxMode { .. })) => {
                 // these answer with the result from the receive loop
                 let (rtx, rrx) = mpsc::channel();

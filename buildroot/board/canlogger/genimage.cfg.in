@@ -23,6 +23,6 @@ image sdcard.img {
 		image = "rootfs.ext4"
 	}
 
-	# Partition 3 (the raw CAN ring) is created on first boot and fills
-	# the rest of the card, whatever its size.
+	# Partitions 3 (the raw CAN ring, the rest of the card, whatever its
+	# size) and 4 (marks, 16 MiB) are created on first boot.
 }

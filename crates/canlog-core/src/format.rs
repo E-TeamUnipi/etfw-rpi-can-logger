@@ -62,7 +62,10 @@ pub mod rt {
     pub const SESSION: u8 = 0x10;
     /// Interface description. iface = index. payload: see `IfaceInfo::encode`
     pub const IFACE: u8 = 0x11;
-    /// Wall clock sync. payload: utc_offset_ns i64, source u8
+    /// Wall clock sync. payload: utc_offset_ns i64, source u8, then
+    /// optionally who synced (utf8, up to 32 bytes; empty on older loggers).
+    /// Every accepted sync is written (rate-limited); checkpoints repeat the
+    /// latest one.
     pub const TIMESYNC: u8 = 0x12;
     /// Session name. payload: utf8
     pub const NAME: u8 = 0x13;
@@ -74,6 +77,10 @@ pub mod rt {
     pub const DROPPED: u8 = 0x16;
     /// Interface state change. iface = index. payload: u8 (see `IfState`)
     pub const IFSTATE: u8 = 0x17;
+    /// Logger identity, after SESSION and in every checkpoint. payload: utf8
+    /// `key=value` (keys: `serial` = the Pi's serial number, `car` from
+    /// logger.conf, `device` = device_name).
+    pub const META: u8 = 0x18;
 }
 
 pub mod time_source {
@@ -82,6 +89,8 @@ pub mod time_source {
     pub const BLE: u8 = 2;
     pub const RTC: u8 = 3;
     pub const MANUAL: u8 = 4;
+    /// `ett add --follow`, from the laptop's clock.
+    pub const ETT: u8 = 5;
 
     pub fn name(v: u8) -> &'static str {
         match v {
@@ -89,6 +98,7 @@ pub mod time_source {
             BLE => "bluetooth",
             RTC => "rtc",
             MANUAL => "manual",
+            ETT => "ett",
             _ => "unknown",
         }
     }
@@ -98,6 +108,7 @@ pub mod time_source {
             "ble" | "bluetooth" => BLE,
             "rtc" => RTC,
             "manual" => MANUAL,
+            "ett" => ETT,
             _ => UNKNOWN,
         }
     }
@@ -240,19 +251,25 @@ impl BlockHeader {
         if h.finalize() != rd32(b, 92) {
             return None;
         }
+        Some(Self::parse(b))
+    }
+
+    /// Read the header fields without any check (a block the logger built
+    /// itself and has not sealed yet: no seq, no CRC).
+    pub fn parse(b: &[u8]) -> BlockHeader {
         let name_len = (b[46] as usize).min(NAME_MAX);
-        Some(BlockHeader {
+        BlockHeader {
             seq: rd64(b, 8),
             session: rd32(b, 16),
             flags: rd32(b, 20),
-            used: used as u16,
+            used: rd16(b, 6),
             record_count: rd16(b, 44),
             base_ts_ns: rd64(b, 24),
             utc_offset_ns: rd64(b, 32) as i64,
             dropped: rd32(b, 40),
             ring_id: rd32(b, 48),
             name: String::from_utf8_lossy(&b[52..52 + name_len]).into_owned(),
-        })
+        }
     }
 }
 
@@ -322,6 +339,15 @@ impl BlockBuilder {
 
     pub fn used(&self) -> usize {
         self.used
+    }
+
+    pub fn count(&self) -> u16 {
+        self.count
+    }
+
+    /// Base timestamp of the block (set by the first record).
+    pub fn base_ts(&self) -> Option<u64> {
+        self.base_ts
     }
 
     /// Append a record. `buf` is the whole block buffer. Returns false if the
@@ -440,12 +466,13 @@ pub enum Record<'a> {
     Can { iface: u8, id: u32, fd: bool, fd_flags: u8, len: u8, data: &'a [u8] },
     Session { version: &'a str },
     Iface { iface: u8, info: IfaceInfo },
-    TimeSync { utc_offset_ns: i64, source: u8 },
+    TimeSync { utc_offset_ns: i64, source: u8, by: &'a str },
     Name(&'a str),
     Mark(&'a str),
     Power { lost: bool },
     Dropped(u32),
     IfState { iface: u8, state: u8 },
+    Meta(&'a str),
     Unknown { typ: u8 },
 }
 
@@ -505,7 +532,8 @@ impl<'a> Iterator for RecordIter<'a> {
                 Some(info) => Record::Iface { iface, info },
                 None => Record::Unknown { typ },
             },
-            rt::TIMESYNC if len >= 9 => Record::TimeSync { utc_offset_ns: rd64(p, 0) as i64, source: p[8] },
+            rt::TIMESYNC if len >= 9 => Record::TimeSync { utc_offset_ns: rd64(p, 0) as i64, source: p[8], by: utf8(&p[9..]) },
+            rt::META => Record::Meta(utf8(p)),
             rt::NAME => Record::Name(utf8(p)),
             rt::MARK => Record::Mark(utf8(p)),
             rt::POWER if len >= 1 => Record::Power { lost: p[0] != 0 },

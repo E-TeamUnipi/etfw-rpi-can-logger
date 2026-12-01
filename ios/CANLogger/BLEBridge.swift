@@ -1,6 +1,7 @@
 import CoreBluetooth
 import SwiftUI
 import WebKit
+import os
 
 /// Web Bluetooth for the page, on CoreBluetooth: answers the "ble" messages
 /// that bridge.js posts ({op, ...}) and pushes disconnects / notifications back
@@ -25,6 +26,7 @@ final class BLEBridge: NSObject, WKScriptMessageHandlerWithReply {
     private var notifyW: [String: [Waiter<Void>]] = [:]
 
     private var picker: PickerModel?
+    private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "canlogger", category: "ble")
 
     struct Fail: Error {
         let name: String, message: String
@@ -72,7 +74,7 @@ final class BLEBridge: NSObject, WKScriptMessageHandlerWithReply {
             return want.str
         case "services":
             let p = try connected(a)
-            try await discoverServices(p, nil)
+            try await discoverServices(p)
             return (p.services ?? []).map { $0.uuid.uuidString.lowercased() }
         case "characteristic":
             let p = try connected(a)
@@ -83,7 +85,7 @@ final class BLEBridge: NSObject, WKScriptMessageHandlerWithReply {
         case "characteristics":
             let p = try connected(a)
             let s = try await service(p, try uuid(a["service"]).cb)
-            try await discoverChars(p, s, nil)
+            try await discoverChars(p, s)
             return (s.characteristics ?? []).map { info($0, uuid: $0.uuid.uuidString.lowercased()) }
         case "read":
             let (p, c) = try known(a)
@@ -116,7 +118,10 @@ final class BLEBridge: NSObject, WKScriptMessageHandlerWithReply {
 
     /// The page was (re)loaded: its device objects are gone, so drop the links.
     func reset() {
-        for p in peripherals.values where p.state != .disconnected { central?.cancelPeripheralConnection(p) }
+        for p in peripherals.values where p.state != .disconnected {
+            log.error("page reloaded: dropping \(p.identifier, privacy: .public)")
+            central?.cancelPeripheralConnection(p)
+        }
         picker?.finish(nil)
     }
 
@@ -231,16 +236,24 @@ final class BLEBridge: NSObject, WKScriptMessageHandlerWithReply {
         }
     }
 
+    /// Discovery always asks for everything, and callers that come while one
+    /// is running wait for it: filtered requests issued side by side (the page
+    /// looks up its three characteristics at once) can each leave only their
+    /// own UUID in CoreBluetooth's list.
     @MainActor
-    private func discoverServices(_ p: CBPeripheral, _ uuids: [CBUUID]?) async throws {
+    private func discoverServices(_ p: CBPeripheral) async throws {
         let k = p.identifier.uuidString
-        try await wait(10, "Service discovery") { self.servicesW[k, default: []].append($0); p.discoverServices(uuids) }
+        try await wait(10, "Service discovery") { w in
+            let idle = self.servicesW[k]?.allSatisfy(\.done) ?? true
+            self.servicesW[k, default: []].append(w)
+            if idle { p.discoverServices(nil) }
+        }
     }
 
     @MainActor
     private func service(_ p: CBPeripheral, _ u: CBUUID) async throws -> CBService {
         if let s = p.services?.first(where: { $0.uuid == u }) { return s }
-        try await discoverServices(p, [u])
+        try await discoverServices(p)
         guard let s = p.services?.first(where: { $0.uuid == u }) else {
             throw Fail(name: "NotFoundError", message: "No Services matching UUID \(u.uuidString.lowercased()) found in Device.")
         }
@@ -248,15 +261,19 @@ final class BLEBridge: NSObject, WKScriptMessageHandlerWithReply {
     }
 
     @MainActor
-    private func discoverChars(_ p: CBPeripheral, _ s: CBService, _ uuids: [CBUUID]?) async throws {
+    private func discoverChars(_ p: CBPeripheral, _ s: CBService) async throws {
         let k = key(s)
-        try await wait(10, "Characteristic discovery") { self.charsW[k, default: []].append($0); p.discoverCharacteristics(uuids, for: s) }
+        try await wait(10, "Characteristic discovery") { w in
+            let idle = self.charsW[k]?.allSatisfy(\.done) ?? true
+            self.charsW[k, default: []].append(w)
+            if idle { p.discoverCharacteristics(nil, for: s) }
+        }
     }
 
     @MainActor
     private func characteristic(_ p: CBPeripheral, _ s: CBService, _ u: CBUUID) async throws -> CBCharacteristic {
         if let c = s.characteristics?.first(where: { $0.uuid == u }) { return c }
-        try await discoverChars(p, s, [u])
+        try await discoverChars(p, s)
         guard let c = s.characteristics?.first(where: { $0.uuid == u }) else {
             throw Fail(name: "NotFoundError", message: "No Characteristics matching UUID \(u.uuidString.lowercased()) found in Service.")
         }
@@ -301,6 +318,11 @@ final class BLEBridge: NSObject, WKScriptMessageHandlerWithReply {
             if w.finish(r) { return true }
         }
         return false
+    }
+
+    /// Resolve every waiter under `key` (shared discoveries).
+    private func finishAll<T>(_ table: inout [String: [Waiter<T>]], _ key: String, _ r: Result<T, Error>) {
+        table.removeValue(forKey: key)?.forEach { $0.finish(r) }
     }
 
     private func popAll<T>(_ table: inout [String: [Waiter<T>]], prefix: String, _ e: Error) {
@@ -350,6 +372,10 @@ extension BLEBridge: CBCentralManagerDelegate, CBPeripheralDelegate {
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
         let id = p.identifier.uuidString
+        // nil when we asked for it; otherwise e.g. "The connection has timed out
+        // unexpectedly." (link lost) or "The specified device has disconnected from us."
+        let reason = error?.localizedDescription ?? (c.state == .poweredOn ? "" : "Bluetooth is off.")
+        log.error("disconnected \(id, privacy: .public): \(error.map { "\($0)" } ?? "requested", privacy: .public)")
         let e = Fail.net("GATT Server is disconnected.")
         popAll(&connectW, prefix: id, e)
         popAll(&servicesW, prefix: id, e)
@@ -357,15 +383,15 @@ extension BLEBridge: CBCentralManagerDelegate, CBPeripheralDelegate {
         popAll(&readW, prefix: id, e)
         popAll(&writeW, prefix: id, e)
         popAll(&notifyW, prefix: id, e)
-        emit(["type": "disconnected", "id": id])
+        emit(["type": "disconnected", "id": id, "reason": reason])
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
-        _ = pop(&servicesW, p.identifier.uuidString, gattError(error))
+        finishAll(&servicesW, p.identifier.uuidString, gattError(error))
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        _ = pop(&charsW, key(s), gattError(error))
+        finishAll(&charsW, key(s), gattError(error))
     }
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor c: CBCharacteristic, error: Error?) {
@@ -390,6 +416,7 @@ extension BLEBridge: CBCentralManagerDelegate, CBPeripheralDelegate {
 final class Waiter<T> {
     private var cont: CheckedContinuation<T, Error>?
     init(_ c: CheckedContinuation<T, Error>) { cont = c }
+    var done: Bool { cont == nil }
     @discardableResult func finish(_ r: Result<T, Error>) -> Bool {
         guard let c = cont else { return false }
         cont = nil

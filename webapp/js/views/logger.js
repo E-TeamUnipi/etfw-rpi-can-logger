@@ -1,26 +1,28 @@
-// Logger tab: connect (Wi-Fi or Bluetooth), status, session controls,
-// recorded sessions (download, or open in the app).
+// Logger tab: connect (Wi-Fi or Bluetooth), status, session controls, marks
+// (views/marks.js), recorded sessions (download, or open in the app).
 
 import { logger, connectWifi, connectBle, disconnect, command, sessions, saveSession, bleSupported, busName, bleName } from '../logger.js';
 import { dataset, openSession, startLive } from '../dataset.js';
 import * as store from '../store.js';
+import * as marks from './marks.js';
 import { h, fill, toast, ask, fmtDur, fmtNum, download } from '../ui.js';
 
-let el, statusSec, busesSec, sessSec, connSec;
+let el, statusSec, marksSec, busesSec, sessSec, connSec;
 let nameDirty = false;
 
 export function init(root) {
   el = root;
   connSec = h('section');
   statusSec = h('section', { hidden: true });
+  marksSec = h('section', { hidden: true });
   busesSec = h('section', { hidden: true });
   sessSec = h('section', { hidden: true });
-  el.append(connSec, statusSec, busesSec, sessSec);
+  el.append(connSec, statusSec, marksSec, busesSec, sessSec);
+  marks.init(marksSec);
   logger.addEventListener('state', renderConn);
   logger.addEventListener('status', renderStatus);
   logger.addEventListener('live', renderConn);
   store.setting('addr', '192.168.4.1').then(a => { logger.addr = a; renderConn(); });
-  store.setting('pin', '').then(p => { logger.pin = p; });
 }
 
 export function show() {
@@ -30,8 +32,6 @@ export function show() {
 function renderConn() {
   const connected = logger.state === 'connected';
   const addr = h('input', { type: 'text', value: logger.addr, 'aria-label': 'Logger address', autocomplete: 'off', size: 14 });
-  const pin = h('input', { type: 'password', value: logger.pin, placeholder: 'PIN (if set)', 'aria-label': 'PIN', autocomplete: 'off', inputmode: 'numeric', size: 8 });
-  pin.onchange = () => { logger.pin = pin.value.trim(); store.setSetting('pin', logger.pin); };
   const wifi = async () => {
     try {
       await connectWifi(addr.value.trim());
@@ -56,8 +56,8 @@ function renderConn() {
       : [
         h('p', {}, h('b', {}, 'Wi-Fi: '), 'join the logger\'s Wi-Fi (ET-18), then connect. Chrome asks once to allow access to devices on your local network: allow it. Gives every frame live, session downloads and sending.'),
         h('form', { onsubmit: e => { e.preventDefault(); wifi(); } },
-          addr, pin, h('button', {}, logger.state === 'connecting' && logger.kind === 'wifi' ? 'Connecting…' : 'Connect over Wi-Fi')),
-        h('p', {}, h('b', {}, 'Bluetooth: '), 'status, ~1 Hz live values, commands. ',
+          addr, h('button', {}, logger.state === 'connecting' && logger.kind === 'wifi' ? 'Connecting…' : 'Connect over Wi-Fi')),
+        h('p', {}, h('b', {}, 'Bluetooth: '), 'status, ~1 Hz live values, commands (sending needs Wi-Fi). ',
           bleSupported() ? '' : h('small', {}, 'This browser has no Web Bluetooth (on iPhone use the Bluefy browser).')),
         h('form', { onsubmit: e => { e.preventDefault(); ble(); } },
           h('button', { disabled: !bleSupported() }, 'Connect over Bluetooth')),
@@ -80,7 +80,7 @@ function buildStatus() {
   };
   nameIn = h('input', { type: 'text', placeholder: 'Name this recording', maxlength: 60, autocomplete: 'off' });
   nameIn.oninput = () => (nameDirty = true);
-  const markIn = h('input', { type: 'text', placeholder: 'Marker text', maxlength: 100, autocomplete: 'off' });
+  const markIn = h('input', { type: 'text', placeholder: 'Note in the log', maxlength: 100, autocomplete: 'off' });
   figs = h('dl');
   clock = h('p');
   wifiForm = h('form', { hidden: true });
@@ -90,14 +90,16 @@ function buildStatus() {
     figs,
     h('form', { onsubmit: e => { e.preventDefault(); nameDirty = false; run({ cmd: 'name', name: nameIn.value }, 'Name saved'); } },
       nameIn, h('button', {}, 'Save name')),
-    h('form', { onsubmit: e => { e.preventDefault(); run({ cmd: 'mark', text: markIn.value || 'marker' }, 'Marker added'); markIn.value = ''; } },
-      markIn, h('button', { value: 'secondary' }, 'Add marker'),
+    h('form', { onsubmit: e => { e.preventDefault(); run({ cmd: 'mark', text: markIn.value || 'marker' }, 'Note added to the log'); markIn.value = ''; } },
+      markIn, h('button', { value: 'secondary' }, 'Add note'),
       h('button', { type: 'button', value: 'secondary', onclick: async () => {
         if (await ask('Close this session and start a new one?', 'New session')) { nameDirty = false; run({ cmd: 'new_session' }, 'New session started'); }
       } }, 'New session')),
     clock, wifiForm);
   wifiForm.append(h('label', {}, h('input', { type: 'checkbox', role: 'switch', onchange: e => run({ cmd: 'wifi', on: e.target.checked }, 'Wi-Fi ' + (e.target.checked ? 'on' : 'off')) }), h('span')));
 }
+
+const fmtAgo = s => s == null ? '' : s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : `${(s / 3600).toFixed(1)} h ago`;
 
 function renderStatus() {
   const s = logger.status;
@@ -115,8 +117,10 @@ function renderStatus() {
     h('div', {}, h('dt', {}, 'holds at this rate'), h('dd', {}, s.ring.hours == null ? '–' : s.ring.hours > 48 ? (s.ring.hours / 24).toFixed(1) + ' d' : s.ring.hours + ' h')),
     h('div', {}, h('dt', {}, 'write errors / lost'), h('dd', {}, `${s.write_errors ?? 0} / ${s.lost ?? 0}`)),
     h('div', {}, h('dt', {}, 'supply'), h('dd', { style: s.power_fail ? 'color:var(--bad)' : '' }, s.power_fail ? 'DOWN' : 'ok')));
+  const last = s.time.last ? ` Last sync ${fmtAgo(s.time.last.age_s)} by ${s.time.last.by || 'someone'} (${s.time.last.source}).` : '';
+  const who = [s.car && `car ${s.car}`, s.serial && `logger ${s.serial}`].filter(Boolean).join(', ');
   fill(clock, h('small', {}, s.time.utc_ms ? `Logger clock ${new Date(s.time.utc_ms).toLocaleString()} (from ${s.time.source}).` : 'Logger clock not set.',
-    s.result ? ` Last command: ${s.result}.` : ''));
+    last, who ? ` ${who[0].toUpperCase() + who.slice(1)}.` : '', s.result ? ` Last command: ${s.result}.` : ''));
   wifiForm.hidden = !s.wifi;
   if (s.wifi) {
     const sw = wifiForm.querySelector('input');

@@ -55,6 +55,25 @@ pub fn iso(utc_ms: i64) -> String {
     format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", c.year, c.month, c.day, c.hour, c.min, c.sec, c.ms)
 }
 
+/// ISO 8601 with microseconds, `2026-09-30T14:12:05.123456Z` (as Python's
+/// datetime and ett write UTC times).
+pub fn iso_us(utc_us: i64) -> String {
+    let c = civil(utc_us.div_euclid(1000));
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z", c.year, c.month, c.day, c.hour, c.min, c.sec, utc_us.rem_euclid(1_000_000))
+}
+
+/// `2026-09-30`.
+pub fn day(utc_ms: i64) -> String {
+    let c = civil(utc_ms);
+    format!("{:04}-{:02}-{:02}", c.year, c.month, c.day)
+}
+
+/// `14:12:05`.
+pub fn hms(utc_ms: i64) -> String {
+    let c = civil(utc_ms);
+    format!("{:02}:{:02}:{:02}", c.hour, c.min, c.sec)
+}
+
 /// Vector ASC header date: `Wed Sep 30 02:12:05.123 pm 2026`.
 pub fn asc_date(utc_ms: i64) -> String {
     let c = civil(utc_ms);

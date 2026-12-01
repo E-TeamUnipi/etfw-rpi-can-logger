@@ -86,6 +86,7 @@ final class WebViewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        Logger(subsystem: Bundle.main.bundleIdentifier ?? "canlogger", category: "page").error("web content process terminated: reloading")
         webView.reload()
     }
 

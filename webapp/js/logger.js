@@ -7,11 +7,13 @@
 
 import * as engine from './engine.js';
 import { parseHex } from './ui.js';
+import * as store from './store.js';
 
 const SVC = '6e7c0001-4f3a-4b8e-9a6d-2c1b0e5f7a10';
 const CH_STATUS = '6e7c0002-4f3a-4b8e-9a6d-2c1b0e5f7a10';
 const CH_LIVE = '6e7c0003-4f3a-4b8e-9a6d-2c1b0e5f7a10';
 const CH_CMD = '6e7c0004-4f3a-4b8e-9a6d-2c1b0e5f7a10';
+const CH_MARKS = '6e7c0005-4f3a-4b8e-9a6d-2c1b0e5f7a10';
 
 const dec = new TextDecoder(), enc = new TextEncoder();
 
@@ -22,7 +24,6 @@ Object.assign(logger, {
   status: null,
   error: null,
   addr: '192.168.4.1',
-  pin: '',
   live: false,       // frames are feeding the engine
   liveFrames: 0,
 });
@@ -47,9 +48,10 @@ function fromWifi(s) {
     session: { id: s.session?.id, name: s.session?.name ?? '', duration_s: s.session?.duration_s, marks: s.session?.marks },
     fps: s.rec?.fps, frames: s.rec?.frames, dropped: s.rec?.dropped_frames,
     write_errors: s.rec?.write_errors, lost: s.rec?.lost_blocks,
-    time: { utc_ms: s.time?.utc_ms, source: s.time?.source },
+    time: { utc_ms: s.time?.utc_ms, source: s.time?.source, last: s.time?.last_sync && { by: s.time.last_sync.by, source: s.time.last_sync.source, age_s: s.time.last_sync.age_s } },
+    car: s.logger?.car, serial: s.logger?.serial,
     ring: { used_pct: s.ring?.used_pct, wrapped: s.ring?.wrapped, hours: s.ring?.hours_at_current_rate, size_mb: s.ring?.size_mb },
-    power_fail: s.power?.fail, uptime_s: s.uptime_s, wifi: null, result: null,
+    power_fail: s.power?.fail, uptime_s: s.uptime_s, wifi: null, result: null, marks_seq: s.marks_seq,
     ifaces: (s.ifaces ?? []).map(i => ({
       idx: i.idx, name: i.name, label: i.label, bitrate: i.bitrate, dbitrate: i.dbitrate, present: i.present, state: i.state,
       fps: i.fps, load: i.load_pct, peak: i.load_peak_pct, max: i.load_max_pct, errors: i.errors, listen_only: i.listen_only,
@@ -63,9 +65,10 @@ function fromBle(s) {
     state: s.st, sim: s.sim,
     session: { id: s.sid, name: s.name ?? '', duration_s: s.dur },
     fps: s.fps, frames: s.fr, dropped: s.drop, write_errors: s.werr, lost: s.lost,
-    time: { utc_ms: s.t, source: s.tsrc },
+    time: { utc_ms: s.t, source: s.tsrc, last: s.ls && { by: s.ls[2], source: s.ls[1], age_s: s.ls[3] } },
+    car: s.car, serial: s.sn,
     ring: { used_pct: s.ring, wrapped: s.wrap, hours: s.hrs },
-    power_fail: s.pf, uptime_s: s.up, wifi: s.wifi, result: s.res,
+    power_fail: s.pf, uptime_s: s.up, wifi: s.wifi, result: s.res, marks_seq: s.mk,
     ifaces: (s.if ?? []).map((i, idx) => ({
       idx, name: i.n, label: i.l, bitrate: i.br, dbitrate: i.dbr, present: i.p, state: i.st, fps: i.fps, load: i.ld,
       peak: i.lp, errors: i.err, listen_only: i.lo, tx_allowed: i.ta, tx_mode: i.tx,
@@ -77,10 +80,18 @@ function setStatus(st) {
   const prev = logger.status;
   logger.status = st;
   emit('status');
+  if (prev?.marks_seq !== st.marks_seq) emit('marks');
   const names = st.ifaces.map(busName).join('\n');
   if (logger.live && prev && prev.ifaces.map(busName).join('\n') !== names && logger.kind === 'wifi') {
     engine.call('live_set_buses', JSON.stringify(st.ifaces.map(busName)));
   }
+}
+
+/** Set the logger's clock from this device, with the marks author as `by`
+ * (the logger takes a session's first sync, then one per 10 s). */
+async function timesync() {
+  const by = await store.setting('author', '').catch(() => '');
+  return command({ cmd: 'timesync', utc_ms: Date.now(), by });
 }
 
 // ------------------------------------------------------------------ Wi-Fi
@@ -140,7 +151,7 @@ export async function connectWifi(addr) {
     throw e;
   }
   setState('connected');
-  await command({ cmd: 'timesync', utc_ms: Date.now() }).catch(() => {});
+  await timesync().catch(() => {});
   pollTimer = setInterval(pollWifi, 1000);
 }
 
@@ -223,7 +234,7 @@ export async function importSession(s, progress) {
 
 // ------------------------------------------------------------------ Bluetooth
 
-let dev = null, chStatus = null, chLive = null, chCmd = null, bleTimer = null, bleLive = false;
+let dev = null, chStatus = null, chLive = null, chCmd = null, chMarks = null, bleTimer = null, bleLive = false;
 let gattChain = Promise.resolve();
 const gatt = fn => (gattChain = gattChain.then(fn, fn));
 const lastSeen = new Map();
@@ -295,9 +306,10 @@ async function connectGatt() {
   const server = await dev.gatt.connect();
   const svc = await server.getPrimaryService(SVC);
   [chStatus, chLive, chCmd] = await Promise.all([CH_STATUS, CH_LIVE, CH_CMD].map(u => svc.getCharacteristic(u)));
+  chMarks = await svc.getCharacteristic(CH_MARKS).catch(() => null);  // loggers before marks lack it
   gattChain = Promise.resolve();
   logger.kind = 'ble';
-  await command({ cmd: 'timesync', utc_ms: Date.now() });
+  await timesync();
   setStatus(fromBle(await readJson(chStatus)));
   setState('connected');
   bleTimer = setInterval(pollBle, 1000);
@@ -307,9 +319,10 @@ export async function connectBle() {
   await disconnect();
   if (!dev) {
     dev = await navigator.bluetooth.requestDevice({ filters: [{ services: [SVC] }] });
-    dev.addEventListener('gattserverdisconnected', () => {
+    dev.addEventListener('gattserverdisconnected', e => {
       clearInterval(bleTimer);
-      if (logger.kind === 'ble') setState('lost', 'Bluetooth connection lost');
+      // e.reason: only the iOS app knows why
+      if (logger.kind === 'ble') setState('lost', 'Bluetooth connection lost' + (e.reason ? `: ${e.reason}` : ''));
     });
   }
   try {
@@ -327,7 +340,6 @@ export const bleName = () => dev?.name;
 /** Send a command ({cmd, ...}). Over Bluetooth the result arrives in status.result. */
 export async function command(obj) {
   const body = { ...obj };
-  if (logger.pin) body.pin = logger.pin;
   if (logger.kind === 'wifi') {
     return http('/api/cmd', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
   }
@@ -337,6 +349,75 @@ export async function command(obj) {
     return { ok: true, pending: true };
   }
   throw new Error('not connected');
+}
+
+// ------------------------------------------------------------------ marks
+// Stored on the logger as ett annotations (crates/canlogd/src/marks.rs).
+
+/** A uuid7 (time-ordered), as ett's annotation ids. */
+export function uuid7() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  let t = Date.now();
+  for (let i = 5; i >= 0; i--) { b[i] = t % 256; t = Math.floor(t / 256); }
+  b[6] = 0x70 | (b[6] & 0x0f);
+  b[8] = 0x80 | (b[8] & 0x3f);
+  const x = [...b].map(v => v.toString(16).padStart(2, '0')).join('');
+  return `${x.slice(0, 8)}-${x.slice(8, 12)}-${x.slice(12, 16)}-${x.slice(16, 20)}-${x.slice(20)}`;
+}
+
+const onName = k => (k === 'recording' ? 'session' : k);
+const valText = v => (typeof v === 'string' ? v : JSON.stringify(v));
+function markText(r) {
+  if (r.op === 'set') return Object.entries(r.attrs ?? {}).map(([k, v]) => `${k}=${valText(v)}`).join(' ');
+  if (r.op === 'unset') return (r.keys ?? []).join(' ');
+  if (r.op === 'add') return `${r.kind}:${r.name}`;
+  return r.target;
+}
+
+/** Today's marks, the current values on the session and the day, the presets.
+ *  {available, error, clockSet, day, presets, session: {target, attrs}, dayAttrs,
+ *   events: [{id, kind, name, t0, t1, author}], recent: [{created, author, op, on, text}]} */
+export async function annotations() {
+  if (logger.kind === 'wifi') {
+    const d = await http('/api/annotations');
+    return {
+      available: d.available, error: d.error, clockSet: d.clock_set, day: d.day, presets: d.presets ?? [],
+      session: d.session, dayAttrs: d.day_attrs, events: d.events ?? [],
+      recent: (d.records ?? []).slice(-12).reverse().map(r => ({ created: r.created, author: r.author, op: r.op, on: onName(r.on_kind), text: markText(r) })),
+    };
+  }
+  if (logger.kind === 'ble') {
+    if (!chMarks) throw new Error('This logger has no marks yet: update it');
+    const d = await readJson(chMarks);
+    return {
+      available: d.ok, error: d.err, clockSet: d.clk, day: d.day, presets: d.pre ?? [], session: d.ses, dayAttrs: d.dat,
+      events: (d.ev ?? []).map(([id, kind, name, t0, t1, author]) => ({ id, kind, name, t0, t1, author })),
+      recent: (d.rec ?? []).map(([created, author, op, on, text]) => ({ created, author, op, on, text })),
+    };
+  }
+  throw new Error('not connected');
+}
+
+/** Store a mark: {author, op, on, attrs | keys | kind, name, t0_ms, t1_ms | ref}.
+ *  Attr values are text as typed: the logger types them as ett does. */
+export async function annotate(mark) {
+  const m = { id: uuid7(), ...mark };
+  if (logger.kind === 'wifi') {
+    return http('/api/annotations', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(m) });
+  }
+  // over Bluetooth the answer comes back in the status ("annotate ok" / "annotate failed: ...")
+  const before = logger.status?.result;
+  await command({ cmd: 'annotate', mark: m });
+  for (let i = 0; i < 30; i++) {
+    await new Promise(r => setTimeout(r, 200));
+    const res = logger.status?.result ?? '';
+    if (res !== before && res.startsWith('annotate')) {
+      if (res === 'annotate ok') return { ok: true };
+      throw new Error(res.replace(/^annotate failed: /, ''));
+    }
+  }
+  // two identical results in a row look unchanged: the marks counter tells
+  return { ok: true, unconfirmed: true };
 }
 
 export async function disconnect() {

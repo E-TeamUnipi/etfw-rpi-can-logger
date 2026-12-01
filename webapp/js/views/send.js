@@ -1,10 +1,10 @@
 // Send tab: one-shot frames on a logger bus, built from the DBC (signal
-// values) or raw. The first frame on a bus switches its adapter out of
+// values) or raw, over Wi-Fi only (the logger refuses sending over
+// Bluetooth). The first frame on a bus switches its adapter out of
 // listen-only; it stays in TX mode (ACKing frames) until switched back here.
 
 import * as engine from '../engine.js';
 import * as profiles from '../profiles.js';
-import * as store from '../store.js';
 import { logger, command, busName } from '../logger.js';
 import { h, fill, toast, ask, hexId, hexData, parseHex } from '../ui.js';
 
@@ -37,7 +37,17 @@ const iface = () => ifaces().find(i => i.name === ifaceName);
 
 function renderTop() {
   if (logger.state !== 'connected') {
-    fill(top, h('h2', {}, h('span', {}, 'Send')), h('p', {}, 'Connect to the logger first (Logger tab). Sending works over Wi-Fi and Bluetooth.'));
+    fill(top, h('h2', {}, h('span', {}, 'Send')), h('p', {}, 'Connect to the logger over Wi-Fi first (Logger tab).'));
+    form.hidden = true;
+    return;
+  }
+  if (logger.kind === 'ble') {
+    // anyone in Bluetooth range can connect, so the logger refuses sending there
+    const back = ifaces().filter(i => i.tx_mode);
+    fill(top, h('h2', {}, h('span', {}, 'Send')),
+      h('p', {}, 'Sending frames needs Wi-Fi: join the logger\'s hotspot and connect over Wi-Fi (Logger tab).'),
+      back.map(i => h('p', {}, h('mark', { 'data-state': 'warn' }, 'TX mode'), ` ${busName(i)} (${i.name}) is out of listen-only. `,
+        h('button', { value: 'secondary', onclick: () => command({ cmd: 'tx_mode', iface: i.name, on: false }).then(() => toast('Back to listen-only'), e => toast(e.message, 5000)) }, 'Back to listen-only'))));
     form.hidden = true;
     return;
   }
@@ -45,13 +55,12 @@ function renderTop() {
   const list = ifaces();
   if (!list.some(i => i.name === ifaceName)) ifaceName = (list.find(i => i.tx_allowed) ?? list[0])?.name ?? '';
   const sel = h('select', { onchange: () => { ifaceName = sel.value; render(); } },
-    list.map(i => h('option', { value: i.name, selected: i.name === ifaceName }, `${busName(i)} (${i.name})${i.tx_allowed ? '' : ' – sending not enabled'}`)));
-  const pin = h('input', { type: 'password', value: logger.pin, placeholder: 'PIN', size: 8, autocomplete: 'off', inputmode: 'numeric', onchange: e => { logger.pin = e.target.value.trim(); store.setSetting('pin', logger.pin); } });
+    list.map(i => h('option', { value: i.name, selected: i.name === ifaceName }, `${busName(i)} (${i.name})${i.tx_allowed ? '' : ' – sending turned off'}`)));
   const i = iface();
   fill(top,
     h('h2', {}, h('span', {}, 'Send on')),
-    h('form', { onsubmit: e => e.preventDefault() }, sel, h('label', {}, 'PIN ', pin)),
-    i && !i.tx_allowed && h('p', {}, h('mark', { 'data-state': 'warn' }, 'disabled'), ' Sending is not enabled on this adapter. Set ', h('code', {}, `can.${i.serial || i.name}.tx = 1`), ' in logger.conf, and a ', h('code', {}, 'control_pin'), '.'),
+    h('form', { onsubmit: e => e.preventDefault() }, sel),
+    i && !i.tx_allowed && h('p', {}, h('mark', { 'data-state': 'warn' }, 'disabled'), ' Sending is turned off on this adapter in logger.conf (', h('code', {}, `can.${i.serial || i.name}.tx = 0`), ').'),
     i?.tx_mode
       ? h('p', {}, h('mark', { 'data-state': 'warn' }, 'TX mode'), ' This adapter is out of listen-only: it ACKs every frame on the bus. ',
           h('button', { value: 'secondary', onclick: () => command({ cmd: 'tx_mode', iface: i.name, on: false }).then(() => toast('Back to listen-only'), e => toast(e.message, 5000)) }, 'Back to listen-only'))
@@ -59,7 +68,7 @@ function renderTop() {
 }
 
 function renderForm() {
-  if (logger.state !== 'connected') return;
+  if (logger.state !== 'connected' || logger.kind === 'ble') return;
   const i = iface();
   const p = i ? profiles.profileForBus(busName(i)) : null;
   const tabs = h('fieldset', {}, h('legend', {}, 'Frame'),

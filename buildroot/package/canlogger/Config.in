@@ -6,7 +6,8 @@ config BR2_PACKAGE_CANLOGGER
 	help
 	  CAN bus logger: canlogd (writes every frame from every
 	  SocketCAN interface to a raw ring partition), canweb (HTTP
-	  status page and downloads), canring (command line reader).
+	  API for the app: status, downloads, sending), canring
+	  (command line reader).
 
 if BR2_PACKAGE_CANLOGGER
 

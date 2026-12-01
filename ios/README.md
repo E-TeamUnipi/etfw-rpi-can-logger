@@ -29,7 +29,7 @@ open CANLogger.xcodeproj # run on a device or simulator
 ```
 
 The simulator has no Bluetooth, but Wi-Fi works against `scripts/run-sim.sh`
-at `127.0.0.1:8080` (PIN `1234`).
+at `127.0.0.1:8080`.
 
 ## TestFlight
 

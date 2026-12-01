@@ -10,6 +10,7 @@ use canlog_core::config::Config;
 use canlog_core::format::*;
 use canlog_core::proto::{self, err, Command};
 use canlog_core::ring::AlignedBuf;
+use canlog_core::stream::{self as cstream, ChunkHead};
 use canlog_core::{boot_ns, realtime_ns};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -23,6 +24,11 @@ const CHECKPOINT_NS: u64 = 30 * SEC;
 const LIVE_MAX: usize = 4096;
 /// 2025-01-01: anything earlier means the clock was never set
 const VALID_TIME_NS: i64 = 1_735_689_600 * 1_000_000_000;
+/// After a session's first clock sync, at most one more per this interval
+/// (anyone near the logger can send them).
+const SYNC_MIN_NS: u64 = 10 * SEC;
+/// Stream v2 watermarks.
+const WATERMARK_NS: u64 = 250 * MS;
 
 struct Live {
     fd: bool,
@@ -56,8 +62,20 @@ pub struct Recorder {
     session_start_flag: bool,
     session_started_at: u64,
     name: String,
+    /// Latest clock sync (offset, source): the system clock and "now".
     time: Option<(i64, u8)>,
+    /// The session's first sync: block headers, file names and marks use it,
+    /// so a session's wall time never moves.
+    session_time: Option<(i64, u8)>,
+    /// Latest sync written: (utc_ms, source, by), and when (boot ns).
+    last_sync: Option<(i64, u8, String)>,
+    t_sync: u64,
     set_clock: bool,
+    // stream v2: number of the open block, how much of it was sent
+    ordinal: u64,
+    streamed: (u16, usize),
+    t_watermark: u64,
+    runs_since: u64,
     dropped_total: u32,
     marks: u32,
     // stats
@@ -117,7 +135,14 @@ impl Recorder {
             session_started_at: now,
             name: cfg.str_or("session_name", ""),
             time: None,
+            session_time: None,
+            last_sync: None,
+            t_sync: 0,
             set_clock: cfg.bool_or("set_system_clock", true),
+            ordinal: 0,
+            streamed: (0, 0),
+            t_watermark: 0,
+            runs_since: 0,
             dropped_total: 0,
             marks: 0,
             live: HashMap::new(),
@@ -206,13 +231,8 @@ impl Recorder {
             flags |= F_SESSION_START;
             self.session_start_flag = false;
         }
-        let (off, src) = self.time.unwrap_or((0, 0));
-        if self.time.is_some() {
-            flags |= F_TIME_VALID;
-            if src == time_source::RTC {
-                flags |= F_TIME_FROM_RTC;
-            }
-        }
+        flags |= self.time_flags();
+        let off = self.session_time.map(|(o, _)| o).unwrap_or(0);
         let hdr = BlockHeader {
             session: self.session_ord,
             flags,
@@ -222,7 +242,108 @@ impl Recorder {
             ..Default::default()
         };
         self.builder.finish(&mut buf, hdr);
-        self.pipe.submit(buf, pf);
+        let h = BlockHeader::parse(&buf);
+        let recs = cstream::block_records(&buf, &h).to_vec();
+        let ord = self.ordinal;
+        let last = (self.shared.stream2_count.load(Relaxed) > 0).then(|| {
+            // the rest of the block, marked complete
+            let mut c = self.chunk_head(ord, h.flags, h.base_ts_ns);
+            c.dropped = h.dropped;
+            c.count = h.record_count;
+            c.last = true;
+            Arc::new(cstream::chunk(&c, &recs, self.streamed.0))
+        });
+        self.shared.bridge.lock().unwrap().finished(crate::stream::Recent { ordinal: ord, hdr: h, recs });
+        if let Some(m) = last {
+            crate::stream::broadcast(&self.shared, m);
+        }
+        self.ordinal += 1;
+        self.streamed = (0, 0);
+        self.pipe.submit(buf, pf, ord);
+    }
+
+    fn time_flags(&self) -> u32 {
+        match self.session_time {
+            Some((_, src)) if src == time_source::RTC => F_TIME_VALID | F_TIME_FROM_RTC,
+            Some(_) => F_TIME_VALID,
+            None => 0,
+        }
+    }
+
+    fn session_id(&self) -> u32 {
+        let base = self.shared.session_base.load(Relaxed);
+        if base > 0 {
+            base + self.session_ord
+        } else {
+            0
+        }
+    }
+
+    /// Head of a live chunk of block `ord` (first_index/count/last: caller).
+    fn chunk_head(&self, ord: u64, flags: u32, base_ts: u64) -> ChunkHead {
+        ChunkHead {
+            boot_id: self.shared.boot_id,
+            ordinal: ord,
+            seq: cstream::NONE,
+            session: self.session_id(),
+            ring_id: self.shared.ring_id.load(Relaxed),
+            flags,
+            first_index: 0,
+            count: 0,
+            base_ts_ns: base_ts,
+            utc_offset_ns: self.session_time.map(|(o, _)| o).unwrap_or(0),
+            dropped: self.dropped_total,
+            last: false,
+        }
+    }
+
+    /// Stream v2: send the records added to the open block since last time.
+    fn stream_delta(&mut self) {
+        let Some(buf) = self.cur.as_ref() else { return };
+        let (n, used) = (self.builder.count(), self.builder.used());
+        if n <= self.streamed.0 {
+            return;
+        }
+        let mut flags = self.builder.flags | self.time_flags();
+        if self.session_start_flag {
+            flags |= F_SESSION_START;
+        }
+        let mut c = self.chunk_head(self.ordinal, flags, self.builder.base_ts().unwrap_or(0));
+        c.first_index = self.streamed.0;
+        c.count = n - self.streamed.0;
+        let mut body = Vec::with_capacity(cstream::CHUNK_HDR + used - self.streamed.1);
+        c.encode(&mut body);
+        body.extend_from_slice(&buf[HDR_LEN + self.streamed.1..HDR_LEN + used]);
+        let m = Arc::new(cstream::msg(cstream::CHUNK, &body));
+        self.shared.bridge.lock().unwrap().open.push(m.clone());
+        crate::stream::broadcast(&self.shared, m);
+        self.streamed = (n, used);
+    }
+
+    fn stream_watermark(&mut self, now: u64) {
+        let (runs, since) = self.shared.runs.lock().unwrap().since(self.runs_since);
+        self.runs_since = since;
+        let idx = if self.cur.is_some() { self.builder.count() } else { 0 };
+        let m = cstream::watermark(self.shared.boot_id, now, self.ordinal, idx, self.session_id(), self.shared.head_seq.load(Relaxed), &runs);
+        crate::stream::broadcast(&self.shared, Arc::new(m));
+    }
+
+    /// Who the logger is: after SESSION and in every checkpoint.
+    fn push_meta(&mut self, now: u64) {
+        let sh = self.shared.clone();
+        for (k, v) in [("serial", &sh.serial), ("car", &sh.car), ("device", &sh.device)] {
+            if !v.is_empty() {
+                let kv = format!("{k}={}", truncate_utf8(v, 200));
+                self.push(rt::META, 0, 0, now, &[kv.as_bytes()]);
+            }
+        }
+    }
+
+    fn push_timesync(&mut self, now: u64) {
+        if let Some((off, src)) = self.time {
+            let by = self.last_sync.as_ref().map(|l| l.2.clone()).unwrap_or_default();
+            self.push(rt::TIMESYNC, 0, 0, now, &[&off.to_le_bytes(), &[src], by.as_bytes()]);
+        }
     }
 
     fn push_checkpoint(&mut self, now: u64) {
@@ -231,9 +352,8 @@ impl Recorder {
             let (idx, enc) = (self.ifaces.list[i].idx, self.ifaces.list[i].info.encode());
             self.push(rt::IFACE, idx, 0, now, &[&enc]);
         }
-        if let Some((off, src)) = self.time {
-            self.push(rt::TIMESYNC, 0, 0, now, &[&off.to_le_bytes(), &[src]]);
-        }
+        self.push_meta(now);
+        self.push_timesync(now);
         if !self.name.is_empty() {
             let n = truncate_utf8(&self.name, 200).to_string();
             self.push(rt::NAME, 0, 0, now, &[n.as_bytes()]);
@@ -246,8 +366,11 @@ impl Recorder {
         self.finish_block(false);
         self.session_start_flag = true;
         self.session_started_at = now;
+        // the clock as it is now is the session's first sync (none yet without one)
+        self.session_time = self.time;
         let v = format!("canlogd {}", env!("CARGO_PKG_VERSION"));
         self.push(rt::SESSION, 0, 0, now, &[v.as_bytes()]);
+        self.push_meta(now);
         self.push_checkpoint(now);
     }
 
@@ -423,6 +546,7 @@ impl Recorder {
             Command::TxMode { iface, on } => self.tx_mode(&iface, on, now),
             cmd => {
                 self.handle_cmd(cmd, now);
+                self.share_clock();
                 proto::ok()
             }
         };
@@ -440,7 +564,7 @@ impl Recorder {
     fn tx_mode(&mut self, iface: &str, on: bool, now: u64) -> Value {
         let Some(i) = self.ifaces.find(iface) else { return err(format!("no interface {iface}")) };
         if on && !self.ifaces.list[i].tx_allowed {
-            return err(format!("sending is not enabled on {iface} (logger.conf: can.<serial, port or name>.tx = 1)"));
+            return err(format!("sending is turned off on {iface} (logger.conf: can.<serial, port or name>.tx = 0)"));
         }
         if self.ifaces.list[i].tx_mode == on {
             return proto::ok();
@@ -500,15 +624,27 @@ impl Recorder {
 
     fn handle_cmd(&mut self, cmd: Command, now: u64) {
         match cmd {
-            Command::Timesync { utc_ms, source } => {
+            Command::Timesync { utc_ms, source, by } => {
                 let src = time_source::parse(source.as_deref().unwrap_or(""));
                 let off = utc_ms as i64 * 1_000_000 - now as i64;
                 // ignore obviously wrong clocks
                 if (utc_ms as i64) * 1_000_000 < VALID_TIME_NS {
                     return;
                 }
+                // the session's first sync always; then at most one per SYNC_MIN_NS
+                let first = self.session_time.is_none();
+                if !first && self.t_sync != 0 && now < self.t_sync + SYNC_MIN_NS {
+                    return;
+                }
+                self.t_sync = now;
+                let by: String = by.unwrap_or_default().chars().filter(|c| !c.is_control()).collect();
+                let by = truncate_utf8(by.trim(), 32).to_string();
                 self.time = Some((off, src));
-                self.push(rt::TIMESYNC, 0, 0, now, &[&off.to_le_bytes(), &[src]]);
+                if first {
+                    self.session_time = self.time;
+                }
+                self.last_sync = Some((utc_ms, src, by));
+                self.push_timesync(now);
                 if self.set_clock && !self.shared.sim {
                     let rt = realtime_ns();
                     let target = utc_ms as i64 * 1_000_000;
@@ -559,13 +695,19 @@ impl Recorder {
                 }
                 self.shared.pf_asserted.store(on, Relaxed);
             }
-            Command::Status | Command::Live { .. } | Command::Subscribe | Command::Stream | Command::Send { .. } | Command::TxMode { .. } => {}
+            Command::Status | Command::Live { .. } | Command::Subscribe | Command::Stream | Command::Stream2 { .. } | Command::Send { .. } | Command::TxMode { .. } | Command::Annotate { .. } | Command::Annotations { .. } => {}
         }
     }
 
     // ------------------------------------------------------------ status
 
+    /// Time and session for the marks, which control clients store.
+    fn share_clock(&self) {
+        *self.shared.clock.lock().unwrap() = crate::marks::Clock { offset_ns: self.session_time.map(|(o, _)| o), session_started_at: self.session_started_at };
+    }
+
     fn publish(&mut self, now: u64, dt_s: f64) {
+        self.share_clock();
         let fr = self.frames_total;
         self.fps = (fr - self.frames_prev) as f64 / dt_s;
         self.frames_prev = fr;
@@ -651,13 +793,28 @@ impl Recorder {
                 "id": if base > 0 { Some(base + self.session_ord) } else { None },
                 "name": self.name,
                 "duration_s": (now - self.session_started_at) / SEC,
-                "start_utc_ms": self.time.map(|(o, _)| (self.session_started_at as i64 + o) / 1_000_000),
+                "start_utc_ms": self.session_time.map(|(o, _)| (self.session_started_at as i64 + o) / 1_000_000),
                 "marks": self.marks,
             },
             "time": {
                 "synced": self.time.is_some(),
                 "source": self.time.map(|(_, s)| time_source::name(s)),
                 "utc_ms": utc_now,
+                // the session's offset (its first sync): what its timestamps use
+                "session_offset_ns": self.session_time.map(|(o, _)| o),
+                "last_sync": self.last_sync.as_ref().map(|(ms, src, by)| json!({
+                    "utc_ms": ms,
+                    "source": time_source::name(*src),
+                    "by": by,
+                    "age_s": now.saturating_sub(self.t_sync) / SEC,
+                })),
+            },
+            "logger": {
+                "serial": sh.serial,
+                "car": sh.car,
+                "device": sh.device,
+                "ring_id": format!("{:08x}", sh.ring_id.load(Relaxed)),
+                "boot_id": format!("{:016x}", sh.boot_id),
             },
             "rec": {
                 "fps": (self.fps * 10.0).round() / 10.0,
@@ -680,6 +837,7 @@ impl Recorder {
                 "fail": sh.pf_asserted.load(Relaxed),
                 "events": sh.pf_events.load(Relaxed),
             },
+            "marks_seq": sh.marks_seq.load(Relaxed),
             "can_socket_error": self.sock_error,
             "ifaces": ifs,
         });
@@ -783,6 +941,13 @@ impl Recorder {
             }
             if !self.builder.is_empty() && now >= self.block_opened + self.flush_ns {
                 self.finish_block(false);
+            }
+            if self.shared.stream2_count.load(Relaxed) > 0 {
+                self.stream_delta();
+                if now >= self.t_watermark + WATERMARK_NS {
+                    self.t_watermark = now;
+                    self.stream_watermark(now);
+                }
             }
             if now >= last_publish + SEC {
                 let dt = (now - last_publish) as f64 / 1e9;

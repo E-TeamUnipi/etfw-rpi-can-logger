@@ -3,6 +3,12 @@
 # the rootfs is briefly remounted read-write).
 . /usr/libexec/canbridge/functions
 [ "$(conf ssh on)" = off ] && idle_forever
+# Authorized keys: the ones built into the image plus authorized_keys on the
+# boot partition (add one from any computer), gathered in RAM: /root/.ssh is a
+# link to /run/ssh because the rootfs is read-only.
+mkdir -p -m 0700 /run/ssh
+cat /usr/share/canlogger/authorized_keys /boot/authorized_keys 2>/dev/null | tr -d '\r' > /run/ssh/authorized_keys
+chmod 0600 /run/ssh/authorized_keys
 KEY=/etc/dropbear/dropbear_ed25519_host_key
 if [ ! -s "$KEY" ]; then
 	mount -o remount,rw / &&
